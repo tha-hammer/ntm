@@ -33,6 +33,15 @@ type fakeAgentMail struct {
 	inbox  map[string][]agentmail.InboxMessage // agent name -> messages
 	tokens map[string]string                   // agent name -> token it issued
 	calls  []fakeAgentMailCall
+
+	imports        []fakeImportCall                // each POST /reminders/import
+	importFailures []agentmail.NoticeImportFailure // failures each import answers with
+}
+
+// fakeImportCall is one POST /reminders/import: its bearer header and records.
+type fakeImportCall struct {
+	Auth    string
+	Records []agentmail.NoticeImportRecord
 }
 
 type fakeAgentMailCall struct {
@@ -43,6 +52,7 @@ type fakeAgentMailCall struct {
 // newFakeAgentMail answers health, ensure_project, register_agent and
 // create_agent_identity (issuing "tok-<name>"), and fetch_inbox, which needs the
 // issued token when there is one. Any other tool gets an empty object.
+// POST /reminders/import is recorded and answered (see failImports).
 func newFakeAgentMail(t *testing.T) *fakeAgentMail {
 	t.Helper()
 	f := &fakeAgentMail{
@@ -96,10 +106,48 @@ func (f *fakeAgentMail) callsFor(tool string) []fakeAgentMailCall {
 	return matched
 }
 
+// failImports makes every import answer with these failures; the rest of each
+// request's records count as imported.
+func (f *fakeAgentMail) failImports(failures ...agentmail.NoticeImportFailure) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.importFailures = failures
+}
+
+func (f *fakeAgentMail) allImports() []fakeImportCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeImportCall(nil), f.imports...)
+}
+
+// serveImport records one POST /reminders/import and answers it.
+func (f *fakeAgentMail) serveImport(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Records []agentmail.NoticeImportRecord `json:"records"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.imports = append(f.imports, fakeImportCall{Auth: r.Header.Get("Authorization"), Records: body.Records})
+	answer := agentmail.NoticeImportResult{
+		Imported: len(body.Records) - len(f.importFailures),
+		Failed:   append([]agentmail.NoticeImportFailure{}, f.importFailures...),
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(answer)
+}
+
 func (f *fakeAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/health") {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/reminders/import" {
+		f.serveImport(w, r)
 		return
 	}
 	var rpc agentmail.JSONRPCRequest

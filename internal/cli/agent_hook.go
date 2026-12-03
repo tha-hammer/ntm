@@ -65,6 +65,7 @@ func newAgentHookCmd() *cobra.Command {
 	}
 	cmd.AddCommand(newAgentHookStopCmd())
 	cmd.AddCommand(newAgentHookMigrateCmd())
+	cmd.AddCommand(newAgentHookImportToldCmd())
 	return cmd
 }
 

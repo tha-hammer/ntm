@@ -1028,6 +1028,37 @@ func (c *Client) sendOverseerMessageHTTP(ctx context.Context, opts OverseerMessa
 	return &result, nil
 }
 
+// NoticeImportBatchSize is the most records Agent Mail takes in one
+// POST /reminders/import.
+const NoticeImportBatchSize = 500
+
+// ImportNotices hands Agent Mail the notices ntm recorded, so it doesn't tell
+// an agent again about a message ntm already told it about, and it keeps ntm's
+// snoozes. It sends NoticeImportBatchSize records per request and adds up the
+// answers; a failure's Index is the record's position in records. Agent Mail
+// never overwrites a notice it has, so sending a record again is safe. The
+// first request that fails ends the import with its error.
+func (c *Client) ImportNotices(ctx context.Context, records []NoticeImportRecord) (*NoticeImportResult, error) {
+	total := &NoticeImportResult{Failed: []NoticeImportFailure{}}
+	for start := 0; start < len(records); start += NoticeImportBatchSize {
+		batch := records[start:min(start+NoticeImportBatchSize, len(records))]
+		var answer NoticeImportResult
+		body := struct {
+			Records []NoticeImportRecord `json:"records"`
+		}{batch}
+		if err := c.postJSON(ctx, "reminders/import", "/reminders/import", body, &answer); err != nil {
+			return nil, err
+		}
+		total.Imported += answer.Imported
+		total.Skipped += answer.Skipped
+		for _, failure := range answer.Failed {
+			failure.Index += start
+			total.Failed = append(total.Failed, failure)
+		}
+	}
+	return total, nil
+}
+
 // ListProjectAgents lists all agents registered in a project.
 // This is useful for discovering recipients for overseer messages.
 func (c *Client) ListProjectAgents(ctx context.Context, projectKey string) ([]Agent, error) {

@@ -3,6 +3,7 @@ package agentmail
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1521,4 +1522,126 @@ func TestNewClient_EnvURLNoTrailingSlash(t *testing.T) {
 	if c.baseURL != "http://envhost:9999/mcp/" {
 		t.Errorf("baseURL = %q, want http://envhost:9999/mcp/", c.baseURL)
 	}
+}
+
+// importCall is one POST /reminders/import the fake server saw.
+type importCall struct {
+	Path, Auth string
+	Records    []map[string]interface{}
+}
+
+// Loop 8, Behavior 6: ImportNotices sends 500 records per request with the
+// bearer token, sums the counts, and numbers failures as the caller does.
+func TestImportNotices_BatchesAndSums(t *testing.T) {
+	var calls []importCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		var body struct {
+			Records []map[string]interface{} `json:"records"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		calls = append(calls, importCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Records: body.Records})
+		w.Header().Set("Content-Type", "application/json")
+		switch len(calls) {
+		case 1:
+			_, _ = w.Write([]byte(`{"imported":500,"skipped":0,"failed":[]}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"imported":498,"skipped":1,"failed":[{"index":3,"reason":"unknown_agent"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"imported":0,"skipped":200,"failed":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	toldAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	until := toldAt.Add(time.Hour)
+	records := make([]NoticeImportRecord, 1200)
+	for i := range records {
+		records[i] = NoticeImportRecord{ProjectKey: "/p", AgentName: "BlueLake", MessageID: int64(i + 1)}
+	}
+	records[0].ToldAt, records[0].ToldBy = &toldAt, "ntm_stop_hook"
+	records[1].SnoozedUntil = &until
+
+	c := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret"))
+	got, err := c.ImportNotices(context.Background(), records)
+	if err != nil {
+		t.Fatalf("ImportNotices: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("requests = %d, want 3", len(calls))
+	}
+	for i, want := range []int{500, 500, 200} {
+		if calls[i].Path != "/reminders/import" || calls[i].Auth != "Bearer secret" || len(calls[i].Records) != want {
+			t.Errorf("request %d: path %q, auth %q, %d records; want /reminders/import, Bearer secret, %d",
+				i, calls[i].Path, calls[i].Auth, len(calls[i].Records), want)
+		}
+	}
+	if first := calls[1].Records[0]["message_id"]; first != float64(501) {
+		t.Errorf("second batch starts at message %v, want 501", first)
+	}
+	sent := calls[0].Records
+	if sent[0]["told_at"] != "2026-11-30T12:00:00Z" || sent[0]["told_by"] != "ntm_stop_hook" || sent[0]["project_key"] != "/p" || sent[0]["agent_name"] != "BlueLake" {
+		t.Errorf("first record = %v", sent[0])
+	}
+	if _, has := sent[0]["snoozed_until"]; has {
+		t.Errorf("record without a snooze sends snoozed_until: %v", sent[0])
+	}
+	for _, key := range []string{"told_at", "told_by"} {
+		if _, has := sent[1][key]; has {
+			t.Errorf("record without a told time sends %s: %v", key, sent[1])
+		}
+	}
+	if sent[1]["snoozed_until"] != "2026-11-30T13:00:00Z" {
+		t.Errorf("second record = %v", sent[1])
+	}
+	if got.Imported != 998 || got.Skipped != 201 || len(got.Failed) != 1 ||
+		got.Failed[0] != (NoticeImportFailure{Index: 503, Reason: "unknown_agent"}) {
+		t.Errorf("result = %+v, want 998 imported, 201 skipped, failure at 503", got)
+	}
+}
+
+func TestImportNotices_Empty(t *testing.T) {
+	c := NewClient(WithBaseURL("http://127.0.0.1:1/mcp/"))
+	got, err := c.ImportNotices(context.Background(), nil)
+	if err != nil || got.Imported != 0 || got.Skipped != 0 || got.Failed == nil || len(got.Failed) != 0 {
+		t.Fatalf("ImportNotices(nil) = %+v, %v; want zero counts, an empty failure list and no request", got, err)
+	}
+}
+
+func TestImportNotices_Errors(t *testing.T) {
+	records := []NoticeImportRecord{{ProjectKey: "/p", AgentName: "BlueLake", MessageID: 1}}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"wrong token", http.StatusUnauthorized, ErrUnauthorized},
+		{"server error", http.StatusInternalServerError, ErrServerUnavailable},
+		{"bad gateway", http.StatusBadGateway, ErrServerUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			_, err := NewClient(WithBaseURL(srv.URL+"/mcp/")).ImportNotices(context.Background(), records)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Operation != "reminders/import" || apiErr.StatusCode != tc.status {
+				t.Fatalf("error = %#v, want an APIError for reminders/import with HTTP %d", err, tc.status)
+			}
+		})
+	}
+	t.Run("connection refused", func(t *testing.T) {
+		_, err := NewClient(WithBaseURL("http://127.0.0.1:1/mcp/")).ImportNotices(context.Background(), records)
+		if !errors.Is(err, ErrServerUnavailable) {
+			t.Fatalf("error = %v, want ErrServerUnavailable", err)
+		}
+	})
 }

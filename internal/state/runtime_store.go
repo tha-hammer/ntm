@@ -2210,6 +2210,58 @@ func (s *Store) SnoozedMessages(project, agent string, now time.Time) (active, e
 	return active, ended, rows.Err()
 }
 
+// MailSnooze is one agent's active snooze of one Agent Mail message.
+type MailSnooze struct {
+	ProjectKey string
+	AgentName  string
+	MessageID  int64
+	Until      time.Time
+}
+
+// ActiveMailSnoozes lists every agent's snoozes that end after now, in every
+// project, in project, agent and message order, for the one-time import into
+// Agent Mail. It matches notices as SnoozedMessages does: mail notices that
+// haven't expired, joined to their item by attentionItemKeyForEvent's key.
+func (s *Store) ActiveMailSnoozes(now time.Time) ([]MailSnooze, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return activeMailSnoozes(s.db, now)
+}
+
+func activeMailSnoozes(db tableQuerier, now time.Time) ([]MailSnooze, error) {
+	rows, err := db.Query(`
+		SELECT e.recipient_project, e.recipient_agent, e.message_id, s.snoozed_until
+		FROM attention_events e
+		JOIN attention_item_states s ON s.item_key = CASE
+			WHEN TRIM(COALESCE(e.dedup_key, '')) != '' THEN 'dedup:' || TRIM(e.dedup_key)
+			ELSE 'cursor:' || e.cursor END
+		WHERE e.message_id IS NOT NULL
+		  AND COALESCE(e.recipient_project, '') != ''
+		  AND COALESCE(e.recipient_agent, '') != ''
+		  AND (e.expires_at IS NULL OR e.expires_at >= datetime('now'))
+		  AND s.state = ?
+		  AND s.snoozed_until IS NOT NULL
+		ORDER BY e.recipient_project, e.recipient_agent, e.message_id`, AttentionStateSnoozed)
+	if err != nil {
+		return nil, fmt.Errorf("active mail snoozes: %w", err)
+	}
+	defer rows.Close()
+	var snoozes []MailSnooze
+	for rows.Next() {
+		var (
+			m     MailSnooze
+			until sql.NullTime
+		)
+		if err := rows.Scan(&m.ProjectKey, &m.AgentName, &m.MessageID, &until); err != nil {
+			return nil, fmt.Errorf("active mail snoozes: %w", err)
+		}
+		if m.Until = until.Time.UTC(); m.Until.After(now) {
+			snoozes = append(snoozes, m)
+		}
+	}
+	return snoozes, rows.Err()
+}
+
 // ResolveAttentionItemKey returns the stable operator-state key for an attention cursor.
 // Recurring items use their durable dedup key; one-off items fall back to a cursor key.
 func (s *Store) ResolveAttentionItemKey(cursor int64) (string, error) {
@@ -2542,6 +2594,53 @@ func getToldRecord(db rowQuerier, projectKey, agentName string, messageID int64)
 		return nil, fmt.Errorf("get told record: parse told_at %q: %w", toldAt, err)
 	}
 	return &rec, nil
+}
+
+// tableQuerier is a database or a transaction, for reads that list rows.
+type tableQuerier interface {
+	rowQuerier
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+// ToldRecordsToImport lists every told record, in project, agent and message
+// order, for the one-time import into Agent Mail. It lists nothing once the
+// told_records table is gone.
+func (s *Store) ToldRecordsToImport() ([]ToldRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return toldRecordsToImport(s.db)
+}
+
+func toldRecordsToImport(db tableQuerier) ([]ToldRecord, error) {
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'told_records'`).Scan(&tables); err != nil {
+		return nil, fmt.Errorf("told records to import: %w", err)
+	}
+	if tables == 0 {
+		return nil, nil
+	}
+	rows, err := db.Query(`
+		SELECT project_key, agent_name, message_id, told_by, told_at FROM told_records
+		ORDER BY project_key, agent_name, message_id`)
+	if err != nil {
+		return nil, fmt.Errorf("told records to import: %w", err)
+	}
+	defer rows.Close()
+	var records []ToldRecord
+	for rows.Next() {
+		var (
+			rec    ToldRecord
+			toldAt string
+		)
+		if err := rows.Scan(&rec.ProjectKey, &rec.AgentName, &rec.MessageID, &rec.ToldBy, &toldAt); err != nil {
+			return nil, fmt.Errorf("told records to import: %w", err)
+		}
+		if rec.ToldAt, err = time.Parse(time.RFC3339, toldAt); err != nil {
+			return nil, fmt.Errorf("told records to import: parse told_at %q: %w", toldAt, err)
+		}
+		records = append(records, rec)
+	}
+	return records, rows.Err()
 }
 
 // EndedSnoozeClaim is a won claim on an ended snooze. A caller whose reminder

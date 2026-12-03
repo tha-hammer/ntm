@@ -373,6 +373,32 @@ type OverseerSendResult struct {
 	SentAt     FlexTime `json:"sent_at"`
 }
 
+// NoticeImportRecord is one notice ntm recorded before Agent Mail kept them:
+// that an agent was told about a message, a snooze on it, or both.
+type NoticeImportRecord struct {
+	ProjectKey   string     `json:"project_key"`
+	AgentName    string     `json:"agent_name"`
+	MessageID    int64      `json:"message_id"`
+	ToldAt       *time.Time `json:"told_at,omitempty"`
+	ToldBy       string     `json:"told_by,omitempty"`
+	SnoozedUntil *time.Time `json:"snoozed_until,omitempty"`
+}
+
+// NoticeImportFailure is one record Agent Mail didn't save. Index is the
+// record's position in the list the caller passed to ImportNotices.
+type NoticeImportFailure struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
+}
+
+// NoticeImportResult is what POST /reminders/import reports. Every record is
+// counted once: imported, skipped (Agent Mail already had a notice), or failed.
+type NoticeImportResult struct {
+	Imported int                   `json:"imported"`
+	Skipped  int                   `json:"skipped"`
+	Failed   []NoticeImportFailure `json:"failed"`
+}
+
 // PrepareThreadOptions contains options for the macro_prepare_thread call.
 // Boolean pointers allow distinguishing "not set" from "explicitly set to false".
 // When nil, server defaults are used (include_examples=true, llm_mode=true, register_if_missing=true).

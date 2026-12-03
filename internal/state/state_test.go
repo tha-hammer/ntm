@@ -2858,6 +2858,76 @@ func TestMigration018_CreatesToldRecords(t *testing.T) {
 	}
 }
 
+// Loop 8, Behavior 7: the import reads every told record, in key order, and
+// nothing once the table is gone.
+func TestToldRecordsToImport(t *testing.T) {
+	store := testRuntimeAttentionStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-10 * 24 * time.Hour) // past retention but not yet collected: still sent
+	idle := toldRecord("/one", "BlueLake", 7, now)
+	idle.ToldBy = ToldByIdleNudge
+	for _, rec := range []ToldRecord{toldRecord("/two", "RedStone", 1, now), idle, toldRecord("/one", "BlueLake", 3, old)} {
+		if _, err := store.ClaimToldRecord(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.ToldRecordsToImport()
+	if err != nil {
+		t.Fatalf("ToldRecordsToImport() error: %v", err)
+	}
+	want := []ToldRecord{toldRecord("/one", "BlueLake", 3, old), idle, toldRecord("/two", "RedStone", 1, now)}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].ProjectKey != want[i].ProjectKey || got[i].AgentName != want[i].AgentName || got[i].MessageID != want[i].MessageID ||
+			got[i].ToldBy != want[i].ToldBy || !got[i].ToldAt.Equal(want[i].ToldAt) {
+			t.Fatalf("record %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	if _, err := store.DB().Exec(`DROP TABLE told_records`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.ToldRecordsToImport(); err != nil || len(got) != 0 {
+		t.Fatalf("without the table: %+v, %v; want none and no error", got, err)
+	}
+}
+
+// Loop 8, Behavior 7: the import reads every agent's active mail snoozes in
+// every project, and leaves out ended, cleared and non-mail ones.
+func TestActiveMailSnoozes(t *testing.T) {
+	store := testRuntimeAttentionStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	later, earlier := now.Add(time.Hour), now.Add(-time.Minute)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 41, "RedStone", "active"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 42, "RedStone", "ended"), AttentionStateSnoozed, &earlier)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "RedStone", 43, "BlueLake", "other agent"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/other", "GreenCastle", 44, "RedStone", "other project"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 45, "RedStone", "cleared"), AttentionStateNew, nil)
+	cursor, err := store.AppendAttentionEvent(&StoredAttentionEvent{
+		Ts: now, Category: "system", EventType: "system.health_change", Source: "test",
+		Actionability: "background", Severity: "info", Summary: "not mail",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSnooze(t, store, cursor, AttentionStateSnoozed, &later)
+
+	got, err := store.ActiveMailSnoozes(now)
+	if err != nil {
+		t.Fatalf("ActiveMailSnoozes() error: %v", err)
+	}
+	want := []MailSnooze{
+		{ProjectKey: "/other", AgentName: "GreenCastle", MessageID: 44, Until: later},
+		{ProjectKey: "/p", AgentName: "BlueLake", MessageID: 41, Until: later},
+		{ProjectKey: "/p", AgentName: "RedStone", MessageID: 43, Until: later},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
 func TestReserveAttentionCursor(t *testing.T) {
 	store := testRuntimeAttentionStore(t)
 	now := time.Now().UTC()
