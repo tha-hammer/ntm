@@ -249,6 +249,9 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if opts.IncludeBodies {
 		args["include_bodies"] = true
 	}
+	if opts.UntoldOnly {
+		args["untold_only"] = true
+	}
 
 	c.attachRegistrationToken(args)
 	result, err := c.callTool(ctx, "fetch_inbox", args)
@@ -1057,6 +1060,28 @@ func (c *Client) ImportNotices(ctx context.Context, records []NoticeImportRecord
 		}
 	}
 	return total, nil
+}
+
+// TurnEndCheck asks Agent Mail for an agent's turn-end reminder. Agent Mail
+// claims what it announces with req.ToldBy, so each message is told once
+// whichever hook asks.
+func (c *Client) TurnEndCheck(ctx context.Context, req TurnEndCheckRequest) (*TurnEndCheckResult, error) {
+	var result TurnEndCheckResult
+	if err := c.postJSON(ctx, "reminders/turn-end", "/reminders/turn-end", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// ReleaseNotices undoes a claim the caller made with TurnEndCheck but could
+// not deliver, so the next check announces those messages again. Agent Mail
+// releases only notices that match the agent, ToldBy and ToldAt.
+func (c *Client) ReleaseNotices(ctx context.Context, req ReleaseNoticesRequest) (*ReleaseNoticesResult, error) {
+	var result ReleaseNoticesResult
+	if err := c.postJSON(ctx, "reminders/release", "/reminders/release", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // ListProjectAgents lists all agents registered in a project.

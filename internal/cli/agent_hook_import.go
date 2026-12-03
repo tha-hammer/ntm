@@ -18,11 +18,12 @@ import (
 // noticeImportTimeout bounds one import run, every batch included.
 const noticeImportTimeout = 2 * time.Minute
 
-// agentMailToldBy maps ntm's told_by names to the ones Agent Mail keeps.
-// Any other name is sent as it is.
+// agentMailToldBy maps the told_by names ntm stored in told_records (its Stop
+// hook's and its idle nudge's) to the ones Agent Mail keeps. Any other name
+// is sent as it is.
 var agentMailToldBy = map[string]string{
-	state.ToldByStopHook:  "ntm_stop_hook",
-	state.ToldByIdleNudge: "ntm_idle_nudge",
+	"stop_hook":  agentmail.ToldByNtmStopHook,
+	"idle_nudge": agentmail.ToldByNtmIdleNudge,
 }
 
 func newAgentHookImportToldCmd() *cobra.Command {
@@ -87,6 +88,37 @@ func importToldRecordsWith(ctx context.Context, store *state.Store, client *agen
 		return nil, nil, err
 	}
 	return records, result, nil
+}
+
+// toldImportTimeout bounds the import migration 019 waits for. It runs while
+// the state store opens, so it is short; a timeout only delays 019.
+const toldImportTimeout = 10 * time.Second
+
+func init() {
+	state.ToldImport = importToldRowsToAgentMail
+}
+
+// importToldRowsToAgentMail is state.ToldImport: it sends the rows migration
+// 019 would drop to the configured Agent Mail.
+func importToldRowsToAgentMail(ctx context.Context, rows state.ToldImportRows) error {
+	return importToldRowsWith(ctx, newAgentMailClient(""), rows)
+}
+
+// importToldRowsWith sends the rows as Agent Mail records and returns an error
+// unless Agent Mail saved or already had every one, so 019 waits otherwise.
+func importToldRowsWith(ctx context.Context, client *agentmail.Client, rows state.ToldImportRows) error {
+	ctx, cancel := context.WithTimeout(ctx, toldImportTimeout)
+	defer cancel()
+	records := noticesToImport(rows.Told, rows.Snoozes)
+	result, err := client.ImportNotices(ctx, records)
+	if err != nil {
+		return err
+	}
+	if len(result.Failed) > 0 {
+		return fmt.Errorf("agent mail didn't import %d of %d records (first: %s)",
+			len(result.Failed), len(records), result.Failed[0].Reason)
+	}
+	return nil
 }
 
 // noticesToImport turns told records and snoozes into Agent Mail records, one

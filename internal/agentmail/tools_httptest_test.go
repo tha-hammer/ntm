@@ -1330,6 +1330,37 @@ func TestFetchInbox_WithAllOptions(t *testing.T) {
 	if receivedArgs["since_ts"] == nil {
 		t.Error("expected since_ts to be set")
 	}
+	if _, set := receivedArgs["untold_only"]; set {
+		t.Errorf("untold_only = %v, want it left out when not asked for", receivedArgs["untold_only"])
+	}
+}
+
+// Loop 8, Behavior 15: UntoldOnly asks fetch_inbox for only the messages no
+// reminder has told the agent about yet.
+func TestFetchInbox_UntoldOnly(t *testing.T) {
+	t.Parallel()
+
+	var receivedArgs map[string]interface{}
+	server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
+		"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+			receivedArgs = args
+			return map[string]interface{}{"result": []InboxMessage{{ID: 3, Subject: "new", From: "RedStone"}}}, nil
+		},
+	}))
+	defer server.Close()
+
+	msgs, err := NewClient(WithBaseURL(server.URL+"/")).FetchInbox(context.Background(), FetchInboxOptions{
+		ProjectKey: "/test", AgentName: "BlueLake", UntoldOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].ID != 3 {
+		t.Fatalf("msgs = %+v, want message 3", msgs)
+	}
+	if receivedArgs["untold_only"] != true {
+		t.Fatalf("untold_only = %v, want true", receivedArgs["untold_only"])
+	}
 }
 
 func TestCallTool_ServerDown(t *testing.T) {
@@ -1644,4 +1675,190 @@ func TestImportNotices_Errors(t *testing.T) {
 			t.Fatalf("error = %v, want ErrServerUnavailable", err)
 		}
 	})
+}
+
+// restCall is one REST request a fake Agent Mail saw: its path, bearer
+// header and JSON body.
+type restCall struct {
+	Path, Auth string
+	Body       map[string]interface{}
+}
+
+// restFake answers every POST with answer and records it.
+func restFake(t *testing.T, answer string) (*httptest.Server, *[]restCall) {
+	t.Helper()
+	var calls []restCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		var body map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		calls = append(calls, restCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: body})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+// Loop 8, Behavior 12: TurnEndCheck posts the turn-end request with the
+// bearer token and decodes a reminder answer, ids and told time included.
+func TestTurnEndCheck_RequestAndReminder(t *testing.T) {
+	srv, calls := restFake(t, `{"status":"reminder","agent_name":"BlueLake","reminder":"You have 2 new messages.","message_ids":[7,9],`+
+		`"messages":[{"id":7,"sender":"RedStone","subject":"plan <draft>\nv2"},{"id":9,"sender":"GreenCastle","subject":""}],`+
+		`"told_at":"2026-12-01T10:00:00.123456Z","settings":{"NO_NAME_NOTICE_RATE":0.1}}`)
+	c := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret"))
+	got, err := c.TurnEndCheck(context.Background(), TurnEndCheckRequest{
+		ProjectKey: "/p", Tool: "codex", SessionID: "s-1", FallbackAgentName: "BlueLake", ToldBy: ToldByNtmStopHook,
+	})
+	if err != nil {
+		t.Fatalf("TurnEndCheck: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("requests = %d, want 1", len(*calls))
+	}
+	call := (*calls)[0]
+	want := map[string]interface{}{"project_key": "/p", "tool": "codex", "session_id": "s-1", "fallback_agent_name": "BlueLake", "told_by": "ntm_stop_hook"}
+	if call.Path != "/reminders/turn-end" || call.Auth != "Bearer secret" || len(call.Body) != len(want) {
+		t.Fatalf("request = %+v, want /reminders/turn-end, Bearer secret, body %v", call, want)
+	}
+	for key, value := range want {
+		if call.Body[key] != value {
+			t.Errorf("body[%s] = %v, want %v", key, call.Body[key], value)
+		}
+	}
+	toldAt := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
+	if got.Status != TurnEndStatusReminder || got.AgentName != "BlueLake" || got.Reminder != "You have 2 new messages." ||
+		len(got.MessageIDs) != 2 || got.MessageIDs[0] != 7 || got.MessageIDs[1] != 9 ||
+		got.ToldAt == nil || !got.ToldAt.Equal(toldAt) || got.Settings["NO_NAME_NOTICE_RATE"] != 0.1 {
+		t.Fatalf("result = %+v", got)
+	}
+	wantMessages := []TurnEndMessage{{ID: 7, Sender: "RedStone", Subject: "plan <draft>\nv2"}, {ID: 9, Sender: "GreenCastle"}}
+	if len(got.Messages) != len(wantMessages) {
+		t.Fatalf("messages = %+v, want %+v", got.Messages, wantMessages)
+	}
+	for i := range wantMessages {
+		if got.Messages[i] != wantMessages[i] {
+			t.Fatalf("message %d = %+v, want %+v (subject raw)", i, got.Messages[i], wantMessages[i])
+		}
+	}
+}
+
+// Loop 8, Behavior 12: optional fields are left out when empty, and the
+// other statuses decode with no ids or time.
+func TestTurnEndCheck_OptionalFieldsAndOtherStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		answer, status, notice string
+	}{
+		{`{"status":"nothing_new","agent_name":"BlueLake","settings":{}}`, TurnEndStatusNothingNew, ""},
+		{`{"status":"disabled","settings":{}}`, TurnEndStatusDisabled, ""},
+		{`{"status":"no_agent","notice":"Name yourself","settings":{}}`, TurnEndStatusNoAgent, "Name yourself"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			srv, calls := restFake(t, tc.answer)
+			got, err := NewClient(WithBaseURL(srv.URL+"/mcp/")).TurnEndCheck(context.Background(), TurnEndCheckRequest{
+				ProjectKey: "/p", Tool: "claude", ToldBy: ToldByNtmIdleNudge,
+			})
+			if err != nil {
+				t.Fatalf("TurnEndCheck: %v", err)
+			}
+			body := (*calls)[0].Body
+			if body["told_by"] != "ntm_idle_nudge" || body["tool"] != "claude" {
+				t.Fatalf("request = %+v", (*calls)[0])
+			}
+			for _, key := range []string{"session_id", "fallback_agent_name"} {
+				if _, has := body[key]; has {
+					t.Errorf("empty %s was sent: %v", key, body)
+				}
+			}
+			if got.Status != tc.status || got.Notice != tc.notice || got.MessageIDs != nil || got.ToldAt != nil {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+}
+
+// Loop 8, Behavior 12: ReleaseNotices posts the release request with the
+// bearer token and returns how many notices Agent Mail released.
+func TestReleaseNotices_Request(t *testing.T) {
+	srv, calls := restFake(t, `{"released":2}`)
+	toldAt := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
+	got, err := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret")).ReleaseNotices(context.Background(), ReleaseNoticesRequest{
+		ProjectKey: "/p", AgentName: "BlueLake", ToldBy: ToldByNtmIdleNudge, ToldAt: toldAt, MessageIDs: []int64{7, 9},
+	})
+	if err != nil {
+		t.Fatalf("ReleaseNotices: %v", err)
+	}
+	call := (*calls)[0]
+	if call.Path != "/reminders/release" || call.Auth != "Bearer secret" || len(call.Body) != 5 ||
+		call.Body["project_key"] != "/p" || call.Body["agent_name"] != "BlueLake" || call.Body["told_by"] != "ntm_idle_nudge" ||
+		call.Body["told_at"] != "2026-12-01T10:00:00.123456Z" {
+		t.Fatalf("request = %+v", call)
+	}
+	if ids, _ := call.Body["message_ids"].([]interface{}); len(ids) != 2 || ids[0] != float64(7) || ids[1] != float64(9) {
+		t.Fatalf("message_ids = %v", call.Body["message_ids"])
+	}
+	if got.Released != 2 {
+		t.Fatalf("result = %+v, want 2 released", got)
+	}
+}
+
+// Loop 8, Behavior 12: both calls map a server that is down or answers 5xx
+// to ErrServerUnavailable, a passed deadline to ErrTimeout, and 401 to
+// ErrUnauthorized.
+func TestTurnEndCheckAndReleaseNotices_Errors(t *testing.T) {
+	calls := map[string]func(c *Client, ctx context.Context) error{
+		"reminders/turn-end": func(c *Client, ctx context.Context) error {
+			_, err := c.TurnEndCheck(ctx, TurnEndCheckRequest{ProjectKey: "/p", Tool: "claude", ToldBy: ToldByNtmStopHook})
+			return err
+		},
+		"reminders/release": func(c *Client, ctx context.Context) error {
+			_, err := c.ReleaseNotices(ctx, ReleaseNoticesRequest{ProjectKey: "/p", AgentName: "BlueLake", ToldBy: ToldByNtmIdleNudge, ToldAt: time.Now(), MessageIDs: []int64{1}})
+			return err
+		},
+	}
+	for op, call := range calls {
+		t.Run(op, func(t *testing.T) {
+			for _, tc := range []struct {
+				status int
+				want   error
+			}{
+				{http.StatusInternalServerError, ErrServerUnavailable},
+				{http.StatusBadGateway, ErrServerUnavailable},
+				{http.StatusUnauthorized, ErrUnauthorized},
+			} {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+				}))
+				err := call(NewClient(WithBaseURL(srv.URL+"/mcp/")), context.Background())
+				srv.Close()
+				var apiErr *APIError
+				if !errors.Is(err, tc.want) || !errors.As(err, &apiErr) || apiErr.Operation != op || apiErr.StatusCode != tc.status {
+					t.Fatalf("HTTP %d: error = %#v, want %v from %s", tc.status, err, tc.want, op)
+				}
+			}
+
+			if err := call(NewClient(WithBaseURL("http://127.0.0.1:1/mcp/")), context.Background()); !errors.Is(err, ErrServerUnavailable) {
+				t.Fatalf("connection refused: error = %v, want ErrServerUnavailable", err)
+			}
+
+			release := make(chan struct{})
+			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			defer slow.Close()
+			defer close(release)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := call(NewClient(WithBaseURL(slow.URL+"/mcp/")), ctx); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("deadline: error = %v, want ErrTimeout", err)
+			}
+		})
+	}
 }

@@ -7,11 +7,14 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,8 +22,11 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/config"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // Live closure tests start a real Agent Mail server from a local checkout and
@@ -43,12 +49,28 @@ type liveAgentMail struct {
 	Token   string // bearer token the server requires
 	LogPath string
 	DBPath  string // the server's SQLite file; tests only read it, to observe stored values
+	Repo    string // the Agent Mail checkout the server runs from
 
 	client *agentmail.Client
 }
 
+// liveAgentMailRepo is the Agent Mail checkout: NTM_AGENT_MAIL_REPO, else
+// ~/Dev/mcp_agent_mail.
+func liveAgentMailRepo(t *testing.T) string {
+	t.Helper()
+	if repo := os.Getenv(liveAgentMailRepoEnv); repo != "" {
+		return repo
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("find home folder for the Agent Mail checkout: %v", err)
+	}
+	return filepath.Join(home, "Dev", "mcp_agent_mail")
+}
+
 // storedToldBy reads the told_by Agent Mail saved for one message and
 // recipient, straight from the server's database (read-only observation).
+// A message with no notice row has told nobody, so it reads as "".
 func (m *liveAgentMail) storedToldBy(t *testing.T, messageID int64, agent string) string {
 	t.Helper()
 	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(m.DBPath))
@@ -59,6 +81,9 @@ func (m *liveAgentMail) storedToldBy(t *testing.T, messageID int64, agent string
 	var toldBy sql.NullString
 	err = db.QueryRow(`SELECT n.told_by FROM message_notices n JOIN agents a ON a.id = n.agent_id
 		WHERE n.message_id = ? AND a.name = ? COLLATE NOCASE`, messageID, agent).Scan(&toldBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
 	if err != nil {
 		t.Fatalf("read told_by for message %d, %s: %v", messageID, agent, err)
 	}
@@ -73,14 +98,7 @@ func startAgentMail(t *testing.T) *liveAgentMail {
 	if testing.Short() {
 		t.Skip("live Agent Mail closure skipped under -short")
 	}
-	repo := os.Getenv(liveAgentMailRepoEnv)
-	if repo == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			t.Fatalf("find home folder for the Agent Mail checkout: %v", err)
-		}
-		repo = filepath.Join(home, "Dev", "mcp_agent_mail")
-	}
+	repo := liveAgentMailRepo(t)
 	python := filepath.Join(repo, ".venv", "bin", "python")
 	if _, err := os.Stat(python); err != nil {
 		t.Fatalf("Agent Mail python not found at %s (set %s to the checkout): %v", python, liveAgentMailRepoEnv, err)
@@ -143,6 +161,7 @@ func startAgentMail(t *testing.T) *liveAgentMail {
 		Token:   token,
 		LogPath: logPath,
 		DBPath:  filepath.Join(tmp, "db.sqlite3"),
+		Repo:    repo,
 	}
 	live.waitReady(t, exited)
 	t.Logf("Agent Mail ready at %s after %s (log %s)", base, time.Since(started).Round(time.Millisecond), logPath)
@@ -267,7 +286,9 @@ func (e *closureEnv) useLiveAgentMail(m *liveAgentMail) {
 }
 
 // insertToldRow writes one row into the helpers' state.db told_records table
-// by SQL, the table ntm used before Agent Mail kept told records.
+// by SQL, the table ntm used before Agent Mail kept told records. The
+// state.db is migrated through 018 only, as an ntm from before Loop 8 left
+// it, so the table is still there.
 func (e *closureEnv) insertToldRow(t *testing.T, project, agent string, messageID int64, toldBy string, toldAt time.Time) {
 	t.Helper()
 	store, err := state.Open(e.stateDB())
@@ -275,8 +296,8 @@ func (e *closureEnv) insertToldRow(t *testing.T, project, agent string, messageI
 		t.Fatalf("open state.db: %v", err)
 	}
 	defer store.Close()
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate state.db: %v", err)
+	if err := store.MigrateThrough(18); err != nil {
+		t.Fatalf("migrate state.db through 018: %v", err)
 	}
 	if _, err := store.DB().Exec(
 		`INSERT INTO told_records (project_key, agent_name, message_id, told_by, told_at) VALUES (?, ?, ?, ?, ?)`,
@@ -295,9 +316,12 @@ func randomHexToken(t *testing.T) string {
 	return hex.EncodeToString(buf)
 }
 
-// Loop 8, Behavior 8: after ntm imports what it already told, Agent Mail's
-// turn-end check has nothing new for that agent, and a second import skips
-// every record.
+// Loop 8, Behaviors 8 and 16: an ntm state.db from before Loop 8 (migrated
+// through 018, one told record for message M) is opened by the ntm binary
+// running agent-hook import-told. Opening the store imports the told record
+// into Agent Mail before migration 019 drops told_records, so the command
+// itself finds nothing left to send. Agent Mail then holds the claim as
+// ntm_stop_hook, and its turn-end check has nothing new for that agent.
 func TestClosure_ImportToldAgentMailLive(t *testing.T) {
 	mail := startAgentMail(t)
 	project := t.TempDir()
@@ -307,25 +331,334 @@ func TestClosure_ImportToldAgentMailLive(t *testing.T) {
 	messageID := mail.sendMessage(t, project, "RedStone", "BlueLake", "already told by ntm")
 
 	env := newClosureEnv(t)
-	env.insertToldRow(t, project, "BlueLake", messageID, state.ToldByStopHook, time.Now())
+	env.insertToldRow(t, project, "BlueLake", messageID, "stop_hook", time.Now())
 	env.useLiveAgentMail(mail)
 
 	first := env.runHelper("execute", "", "agent-hook", "import-told")
-	if first.err != nil || !strings.Contains(first.stdout, "Imported 1, skipped 0, failed 0.") {
+	if first.err != nil || strings.TrimSpace(first.stdout) != "Imported 0, skipped 0, failed 0." {
 		t.Fatalf("first import: exit %d, err %v\nstdout: %s\nstderr: %s", first.code, first.err, first.stdout, first.stderr)
 	}
 	t.Logf("first import: %s", strings.TrimSpace(first.stdout))
 	if got := mail.storedToldBy(t, messageID, "BlueLake"); got != "ntm_stop_hook" {
-		t.Fatalf("stored told_by = %q, want ntm_stop_hook (ntm's stop_hook, mapped)", got)
+		t.Fatalf("stored told_by = %q, want ntm_stop_hook (ntm's stop_hook, mapped, imported when the store opened)", got)
 	}
+	assertNoToldRecordsTable(t, env.stateDB())
 
 	if answer := mail.turnEnd(t, project, "BlueLake"); answer["status"] != "nothing_new" {
 		t.Fatalf("turn-end for BlueLake = %v, want status nothing_new", answer)
 	}
 
 	second := env.runHelper("execute", "", "agent-hook", "import-told")
-	if second.err != nil || !strings.Contains(second.stdout, "Imported 0, skipped 1, failed 0.") {
+	if second.err != nil || strings.TrimSpace(second.stdout) != "Imported 0, skipped 0, failed 0." {
 		t.Fatalf("second import: exit %d, err %v\nstdout: %s\nstderr: %s", second.code, second.err, second.stdout, second.stderr)
 	}
 	t.Logf("second import: %s", strings.TrimSpace(second.stdout))
+}
+
+// untoldIDs lists the ids fetch_inbox untold_only=true returns for agent: the
+// messages no hook or nudge has told it about yet. It is a raw MCP call
+// because ntm's FetchInbox has no untold_only option. The server's
+// fetch_inbox takes no registration_token, so none is sent.
+func (m *liveAgentMail) untoldIDs(t *testing.T, project, agent string) []int64 {
+	t.Helper()
+	args := map[string]any{"project_key": project, "agent_name": agent, "untold_only": true, "limit": 50}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "fetch_inbox", "arguments": args},
+	})
+	if err != nil {
+		t.Fatalf("encode fetch_inbox call: %v", err)
+	}
+	req, err := http.NewRequestWithContext(m.ctx(t), http.MethodPost, m.MCPURL, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build fetch_inbox call: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+m.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("fetch_inbox untold_only: %v\n%s", err, m.logTail())
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetch_inbox untold_only: HTTP %d: %s", resp.StatusCode, raw)
+	}
+	type item struct {
+		ID int64 `json:"id"`
+	}
+	var rpc struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			StructuredContent *struct {
+				Result []item `json:"result"`
+			} `json:"structuredContent"`
+			IsError bool `json:"isError"`
+		} `json:"result"`
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rpc); err != nil {
+		t.Fatalf("decode fetch_inbox answer %q: %v", raw, err)
+	}
+	if len(rpc.Error) > 0 || rpc.Result.IsError {
+		t.Fatalf("fetch_inbox untold_only failed: %s", raw)
+	}
+	if len(rpc.Result.Content) == 0 {
+		// An empty list comes back with no text content, only structured.
+		if rpc.Result.StructuredContent == nil {
+			t.Fatalf("fetch_inbox untold_only answered no content: %s", raw)
+		}
+		ids := make([]int64, 0, len(rpc.Result.StructuredContent.Result))
+		for _, it := range rpc.Result.StructuredContent.Result {
+			ids = append(ids, it.ID)
+		}
+		return ids
+	}
+	text := []byte(rpc.Result.Content[0].Text)
+	var items []item
+	if err := json.Unmarshal(text, &items); err != nil {
+		var wrapped struct {
+			Result []item `json:"result"`
+		}
+		if err := json.Unmarshal(text, &wrapped); err != nil {
+			t.Fatalf("decode fetch_inbox messages %q: %v", text, err)
+		}
+		items = wrapped.Result
+	}
+	ids := make([]int64, 0, len(items))
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	return ids
+}
+
+// registrationToken is the token Agent Mail issued when agent registered.
+func (m *liveAgentMail) registrationToken(t *testing.T, project, agent string) string {
+	t.Helper()
+	token := m.client.RegistrationToken(project, agent)
+	if token == "" {
+		t.Fatalf("no registration token kept for %s in %s", agent, project)
+	}
+	return token
+}
+
+// runAgentMailHook runs Agent Mail's own Stop hook, am-hook from the
+// checkout's virtualenv, in dir with Claude's stdin, as agent. Its log goes
+// under the environment's HOME. It returns the hook's stdout.
+func (e *closureEnv) runAgentMailHook(t *testing.T, m *liveAgentMail, dir, agent, stdin string) string {
+	t.Helper()
+	hook := filepath.Join(m.Repo, ".venv", "bin", "am-hook")
+	if _, err := os.Stat(hook); err != nil {
+		t.Fatalf("Agent Mail hook not found at %s: %v", hook, err)
+	}
+	cmd := exec.Command(hook, "stop", "--tool", "claude", "--project", dir)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"HOME="+e.vars["HOME"],
+		"AGENT_MAIL_URL="+m.BaseURL,
+		"AGENT_MAIL_TOKEN="+m.Token,
+		"AGENT_NAME="+agent,
+		"MCP_AGENT_MAIL_AGENT_NAME=",
+		"MCP_AGENT_MAIL_WINDOW_ID=",
+	)
+	cmd.Stdin = strings.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("am-hook stop: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	return stdout.String()
+}
+
+// hookAnnounced reports whether a Stop hook's stdout is a block decision whose
+// reason names subject. Empty stdout is false; anything else fails the test.
+func hookAnnounced(t *testing.T, name, out, subject string) bool {
+	t.Helper()
+	if strings.TrimSpace(out) == "" {
+		return false
+	}
+	decision := parseStopDecision(t, out)
+	if decision.Decision != "block" || !strings.Contains(decision.Reason, subject) {
+		t.Fatalf("%s printed %q, want a block decision naming %q or nothing", name, out, subject)
+	}
+	return true
+}
+
+// Loop 8, Behavior 17: with ntm's Stop hook and Agent Mail's own Stop hook in
+// one repo, the agent is told about a message once in total, in either order,
+// and Agent Mail records which hook told it.
+func TestClosure_BothStopHooksTellOnceAgentMailLive(t *testing.T) {
+	mail := startAgentMail(t)
+
+	cases := []struct {
+		name       string
+		ntmFirst   bool
+		wantToldBy string
+	}{
+		{name: "ntm first", ntmFirst: true, wantToldBy: "ntm_stop_hook"},
+		{name: "agent mail first", ntmFirst: false, wantToldBy: "turn_end_hook"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newClosureEnv(t)
+			project := env.workDir
+			mail.ensureProject(t, project)
+			mail.registerAgent(t, project, "RedStone")
+			mail.registerAgent(t, project, "BlueLake")
+			subject := "stop hooks closure: " + tc.name
+			messageID := mail.sendMessage(t, project, "RedStone", "BlueLake", subject)
+
+			env.useLiveAgentMail(mail)
+			env.set("AGENT_NAME", "BlueLake")
+			env.seedRegistry(t, "stoplive", "BlueLake", mail.registrationToken(t, project, "BlueLake"))
+
+			stdinBytes, err := json.Marshal(map[string]any{"session_id": "s1", "cwd": project, "stop_hook_active": false})
+			if err != nil {
+				t.Fatalf("encode stop input: %v", err)
+			}
+			stdin := string(stdinBytes)
+			runNtm := func() string {
+				run := env.runHelper("execute", stdin, "agent-hook", "stop", "--project", project)
+				if run.err != nil {
+					t.Fatalf("ntm agent-hook stop: %v\nstdout: %s", run.err, run.stdout)
+				}
+				return run.stdout
+			}
+			runAgentMail := func() string { return env.runAgentMailHook(t, mail, project, "BlueLake", stdin) }
+
+			var ntmOut, amOut string
+			if tc.ntmFirst {
+				ntmOut = runNtm()
+				amOut = runAgentMail()
+			} else {
+				amOut = runAgentMail()
+				ntmOut = runNtm()
+			}
+			ntmTold := hookAnnounced(t, "ntm agent-hook stop", ntmOut, subject)
+			amTold := hookAnnounced(t, "am-hook stop", amOut, subject)
+			t.Logf("ntm hook announced: %v; am-hook announced: %v", ntmTold, amTold)
+			if ntmTold == amTold {
+				t.Fatalf("want exactly one hook to announce %q; ntm announced %v, am-hook announced %v\nntm stdout: %q\nam-hook stdout: %q",
+					subject, ntmTold, amTold, ntmOut, amOut)
+			}
+			if first := ntmTold == tc.ntmFirst; !first {
+				t.Fatalf("the hook that ran second announced (ntm first = %v, ntm announced = %v)", tc.ntmFirst, ntmTold)
+			}
+			if got := mail.storedToldBy(t, messageID, "BlueLake"); got != tc.wantToldBy {
+				t.Fatalf("stored told_by = %q, want %q", got, tc.wantToldBy)
+			}
+		})
+	}
+}
+
+// useInProcessLiveAgentMail points this test process at the live server, with
+// its own config, data and home folders, so ntm code run in-process (the idle
+// nudger) reaches Agent Mail and keeps its state in temporary folders.
+func useInProcessLiveAgentMail(t *testing.T, m *liveAgentMail) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("AGENT_MAIL_URL", m.MCPURL)
+	t.Setenv("AGENT_MAIL_TOKEN", m.Token)
+
+	previousCfg := cfg
+	testCfg := config.Default()
+	testCfg.AgentMail.Enabled = true
+	cfg = testCfg
+	closeRobotPersistence()
+	t.Cleanup(func() {
+		closeRobotPersistence()
+		cfg = previousCfg
+	})
+}
+
+// Loop 8, Behavior 18: the idle nudge claims through Agent Mail. A send that
+// fails leaves the message untold there; the next poll types the reminder once,
+// Agent Mail records ntm_idle_nudge, and its turn-end check then has nothing
+// new. Only the pane side (targets, pane state, typing) is faked; the nudger's
+// Agent Mail wiring is production's, pointed at the live server.
+func TestClosure_IdleNudgeClaimsAndReleasesAgentMailLive(t *testing.T) {
+	mail := startAgentMail(t)
+	useInProcessLiveAgentMail(t, mail)
+
+	project := filepath.Join(t.TempDir(), "project")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatalf("create project folder: %v", err)
+	}
+	mail.ensureProject(t, project)
+	mail.registerAgent(t, project, "RedStone")
+	mail.registerAgent(t, project, "BlueLake")
+
+	const session = "nudgelive"
+	registry := agentmail.NewSessionAgentRegistry(session, project)
+	registry.AddAgent(session+"__cc_1", "%1", "BlueLake")
+	registry.SetRegistrationToken("BlueLake", mail.registrationToken(t, project, "BlueLake"))
+	if err := agentmail.SaveSessionAgentRegistry(registry); err != nil {
+		t.Fatalf("save session registry: %v", err)
+	}
+
+	subject := "idle nudge closure check"
+	messageID := mail.sendMessage(t, project, "RedStone", "BlueLake", subject)
+
+	target := nudgeTarget{PaneID: "%1", AgentType: tmux.AgentClaude, Agent: "BlueLake"}
+	var sent []string
+	var sendErr error
+	deps := productionIdleNudgeDeps(session, &resilience.SpawnManifest{Session: session, ProjectDir: project})
+	deps.Targets = func(context.Context) ([]nudgeTarget, error) { return []nudgeTarget{target}, nil }
+	deps.PaneState = func(context.Context, nudgeTarget) (paneNudgeState, error) {
+		return paneNudgeState{Live: true, Idle: true}, nil
+	}
+	var recorded []string
+	deps.Record = func(agent string, msg agentmail.InboxMessage) {
+		recorded = append(recorded, fmt.Sprintf("%s %d %s: %s", agent, msg.ID, msg.From, msg.Subject))
+	}
+	deps.Send = func(_ nudgeTarget, text string) error {
+		if sendErr != nil {
+			return sendErr
+		}
+		sent = append(sent, text)
+		return nil
+	}
+	nudger := newIdleNudger(deps)
+
+	// Poll 1: typing fails, so the claim must be released in Agent Mail.
+	sendErr = errors.New("tmux send failed (test)")
+	nudger.poll(context.Background())
+	if len(sent) != 0 {
+		t.Fatalf("a failing sender recorded %d sends", len(sent))
+	}
+	if untold := mail.untoldIDs(t, project, "BlueLake"); !slices.Contains(untold, messageID) {
+		t.Fatalf("after the failed send, fetch_inbox untold_only = %v, want it to still list message %d (claim not released)", untold, messageID)
+	}
+
+	// Poll 2: typing works, so the reminder goes out once.
+	sendErr = nil
+	nudger.poll(context.Background())
+	if len(sent) != 1 || !strings.Contains(sent[0], subject) {
+		t.Fatalf("after the working poll, sent = %q, want one reminder naming %q", sent, subject)
+	}
+	if got := mail.storedToldBy(t, messageID, "BlueLake"); got != "ntm_idle_nudge" {
+		t.Fatalf("stored told_by = %q, want ntm_idle_nudge (the nudge claims through Agent Mail)", got)
+	}
+	// Each poll that claimed recorded a feed event with Agent Mail's sender
+	// and subject: the failed one (before its release) and the working one.
+	wantRecord := fmt.Sprintf("BlueLake %d RedStone: %s", messageID, subject)
+	if len(recorded) != 2 || recorded[0] != wantRecord || recorded[1] != wantRecord {
+		t.Fatalf("feed records = %q, want %q twice", recorded, wantRecord)
+	}
+	if answer := mail.turnEnd(t, project, "BlueLake"); answer["status"] != "nothing_new" {
+		t.Fatalf("turn-end for BlueLake = %v, want status nothing_new", answer)
+	}
+
+	// Poll 3: nothing new, nothing typed.
+	nudger.poll(context.Background())
+	if len(sent) != 1 {
+		t.Fatalf("a later poll typed again: %q", sent)
+	}
 }

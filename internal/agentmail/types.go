@@ -312,6 +312,9 @@ type FetchInboxOptions struct {
 	SinceTS       *time.Time
 	Limit         int
 	IncludeBodies bool
+	// UntoldOnly lists only messages no reminder has told the agent about
+	// yet. It claims nothing.
+	UntoldOnly bool
 }
 
 // FileReservationOptions contains options for reserving file paths.
@@ -397,6 +400,76 @@ type NoticeImportResult struct {
 	Imported int                   `json:"imported"`
 	Skipped  int                   `json:"skipped"`
 	Failed   []NoticeImportFailure `json:"failed"`
+}
+
+// The told_by values ntm claims notices with, so Agent Mail can tell ntm's
+// claims from its own turn-end hook's, and a release only undoes ntm's own.
+const (
+	ToldByNtmStopHook  = "ntm_stop_hook"
+	ToldByNtmIdleNudge = "ntm_idle_nudge"
+)
+
+// The statuses POST /reminders/turn-end answers with.
+const (
+	TurnEndStatusReminder   = "reminder"
+	TurnEndStatusNothingNew = "nothing_new"
+	TurnEndStatusDisabled   = "disabled"
+	TurnEndStatusNoAgent    = "no_agent"
+)
+
+// TurnEndCheckRequest is what POST /reminders/turn-end takes. Agent Mail finds
+// the agent by the (Tool, SessionID) link first, then by FallbackAgentName,
+// and claims the mail it announces with ToldBy.
+type TurnEndCheckRequest struct {
+	ProjectKey        string `json:"project_key"`
+	Tool              string `json:"tool"` // "claude" or "codex"
+	SessionID         string `json:"session_id,omitempty"`
+	FallbackAgentName string `json:"fallback_agent_name,omitempty"`
+	ToldBy            string `json:"told_by"`
+}
+
+// TurnEndCheckResult is Agent Mail's turn-end answer. With Status "reminder",
+// Reminder is the text to show the agent, MessageIDs and ToldAt name the
+// claim, so a caller that can't deliver it can release it (ReleaseNotices),
+// and Messages lists the claimed messages in the same order. Notice is set
+// with "no_agent".
+type TurnEndCheckResult struct {
+	Status     string           `json:"status"`
+	AgentName  string           `json:"agent_name"`
+	Reminder   string           `json:"reminder"`
+	MessageIDs []int64          `json:"message_ids"`
+	Messages   []TurnEndMessage `json:"messages"`
+	ToldAt     *time.Time       `json:"told_at"`
+	Notice     string           `json:"notice"`
+	Settings   map[string]any   `json:"settings"`
+}
+
+// TurnEndMessage is one message a turn-end check claimed. Sender and Subject
+// are as stored, written by other agents, so they are untrusted text.
+type TurnEndMessage struct {
+	ID      int64  `json:"id"`
+	Sender  string `json:"sender"`
+	Subject string `json:"subject"`
+}
+
+// InboxMessage is the message as ntm's attention feed records it.
+func (m TurnEndMessage) InboxMessage() InboxMessage {
+	return InboxMessage{ID: int(m.ID), From: m.Sender, Subject: m.Subject}
+}
+
+// ReleaseNoticesRequest is what POST /reminders/release takes: a claim to
+// undo, named by the ToldBy and ToldAt the turn-end answer gave.
+type ReleaseNoticesRequest struct {
+	ProjectKey string    `json:"project_key"`
+	AgentName  string    `json:"agent_name"`
+	ToldBy     string    `json:"told_by"`
+	ToldAt     time.Time `json:"told_at"`
+	MessageIDs []int64   `json:"message_ids"`
+}
+
+// ReleaseNoticesResult is how many notices POST /reminders/release undid.
+type ReleaseNoticesResult struct {
+	Released int `json:"released"`
 }
 
 // PrepareThreadOptions contains options for the macro_prepare_thread call.

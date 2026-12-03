@@ -20,7 +20,6 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/claudeconfig"
-	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"pgregory.net/rapid"
 )
@@ -286,23 +285,12 @@ func (e *closureEnv) monitorLog(t *testing.T, session string) string {
 	return string(content)
 }
 
-// told reads the told record for one message from the helpers' state.db.
-func (e *closureEnv) told(t *testing.T, project, agent string, messageID int64) *state.ToldRecord {
-	t.Helper()
-	store, err := state.Open(e.stateDB())
-	if err != nil {
-		t.Fatalf("open state.db: %v", err)
-	}
-	defer store.Close()
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate state.db: %v", err)
-	}
-	rec, err := store.GetToldRecord(project, agent, messageID)
-	if err != nil {
-		t.Fatalf("read told record: %v", err)
-	}
-	return rec
-}
+// fakeReminderEnd is the last line of the fake Agent Mail's reminder text, so
+// a stand-in that typed it has the whole reminder.
+const fakeReminderEnd = "Read as agent_name"
+
+// fakeReminderStart begins the fake Agent Mail's reminder text.
+const fakeReminderStart = "Agent Mail has"
 
 // spawnNudgeAgent spawns one stand-in Claude agent in a git repo, shows the
 // idle screen, and returns its pid folder and Agent Mail name. spawnArgs are
@@ -337,20 +325,31 @@ func TestClosure_IdleAgentNudgedOnce(t *testing.T) {
 
 	env.startMonitor(t, "nudgetest")
 
-	got := agents.waitTyped(t, pid, "to read them", 15*time.Second)
-	if strings.Count(got, "You have 2 new messages") != 1 ||
+	got := agents.waitTyped(t, pid, fakeReminderEnd, 15*time.Second)
+	if strings.Count(got, fakeReminderStart+" 2 for "+agent) != 1 ||
 		!strings.Contains(got, "from RedStone: first") || !strings.Contains(got, "from RedStone: second") ||
 		!strings.Contains(got, fmt.Sprintf("agent_name %q", agent)) {
 		t.Fatalf("typed = %q", got)
 	}
-	for _, id := range []int64{71, 72} {
-		rec := env.told(t, project, agent, id)
-		if rec == nil || rec.ToldBy != state.ToldByIdleNudge {
-			t.Fatalf("told record for %d = %+v", id, rec)
+	// Loop 8: Agent Mail holds the claims, made as ntm_idle_nudge for the
+	// session's project, and nothing was fetched without untold_only.
+	for _, id := range []int{71, 72} {
+		if n, ok := mail.notice(agent, id); !ok || n.ToldBy != agentmail.ToldByNtmIdleNudge {
+			t.Fatalf("claim on %d = %+v, %v; want ntm_idle_nudge", id, n, ok)
+		}
+	}
+	for _, check := range mail.allTurnEnds() {
+		if check.Request.ProjectKey != project || check.Request.ToldBy != agentmail.ToldByNtmIdleNudge {
+			t.Fatalf("turn-end check = %+v, want project %s as ntm_idle_nudge", check.Request, project)
+		}
+	}
+	for _, fetch := range mail.callsFor("fetch_inbox") {
+		if !fetch.UntoldOnly {
+			t.Fatalf("fetch_inbox without untold_only: %+v", fetch)
 		}
 	}
 	// A real agent shows its idle screen again after a reminder, so only the
-	// told records can keep later polls from typing it again.
+	// claims in Agent Mail can keep later polls from typing it again.
 	agents.setScreen(t, pid, "cc_idle.txt")
 	time.Sleep(3 * time.Second)
 	if again := agents.typed(t, pid); again != got {
@@ -390,8 +389,8 @@ func TestClosure_ToldOnceAcrossHookAndNudge(t *testing.T) {
 	if typed := agents.typed(t, pid); typed != nudged {
 		t.Fatalf("typed into a busy agent: %q", strings.TrimPrefix(typed, nudged))
 	}
-	if rec := env.told(t, env.projectDir("toldonce"), agent, 73); rec != nil {
-		t.Fatalf("claimed while busy: %+v", rec)
+	if n, ok := mail.notice(agent, 73); ok {
+		t.Fatalf("claimed while busy: %+v", n)
 	}
 	decision := parseStopDecision(t, runStopHook(t, env, "toldonce", agent))
 	if !strings.Contains(decision.Reason, "from RedStone: third") {
@@ -416,9 +415,9 @@ func TestClosure_MonitorRestartDoesNotRepeat(t *testing.T) {
 	mail.addMessage(agent, agentmail.InboxMessage{ID: 72, From: "RedStone", Subject: "second"})
 
 	stop := env.startMonitor(t, "restart")
-	first := agents.waitTyped(t, pid, "to read them", 15*time.Second)
+	first := agents.waitTyped(t, pid, fakeReminderEnd, 15*time.Second)
 	// A real agent shows its idle screen again after a reminder, so only the
-	// told records can keep it from being told twice.
+	// claims in Agent Mail can keep it from being told twice.
 	agents.setScreen(t, pid, "cc_idle.txt")
 	stop()
 	env.startMonitor(t, "restart")
@@ -444,11 +443,11 @@ func TestClosure_ShellPaneNeverTyped(t *testing.T) {
 	time.Sleep(4 * time.Second)
 
 	screen := env.runShell(t, env.workDir, "tmux capture-pane -p -t shellpane", "")
-	if strings.Contains(screen, "not for a shell") || strings.Contains(screen, "new message") {
+	if strings.Contains(screen, "not for a shell") || strings.Contains(screen, fakeReminderStart) {
 		t.Fatalf("reminder typed at a shell prompt:\n%s", screen)
 	}
-	if rec := env.told(t, env.projectDir("shellpane"), agent, 81); rec != nil {
-		t.Fatalf("claimed for a shell pane: %+v", rec)
+	if n, ok := mail.notice(agent, 81); ok {
+		t.Fatalf("claimed for a shell pane: %+v", n)
 	}
 	if n := strings.Count(env.monitorLog(t, "shellpane"), "no agent running in pane"); n != 1 {
 		t.Fatalf("log lines = %d, want 1:\n%s", n, env.monitorLog(t, "shellpane"))
@@ -475,7 +474,7 @@ func TestClosure_AddedAgentNudged(t *testing.T) {
 	if got := agents.waitTyped(t, addedPID, "added nudge", 15*time.Second); !strings.Contains(got, fmt.Sprintf("agent_name %q", added)) {
 		t.Fatalf("added agent typed = %q", got)
 	}
-	if got := agents.typed(t, firstPID); strings.Contains(got, "new message") {
+	if got := agents.typed(t, firstPID); strings.Contains(got, fakeReminderStart) {
 		t.Fatalf("the first agent got a reminder: %q", got)
 	}
 }
@@ -570,11 +569,11 @@ func TestClosure_TypingHoldsNudge(t *testing.T) {
 	if err := <-typingErr; err != nil {
 		t.Fatalf("typing into the client: %v", err)
 	}
-	if strings.Contains(held, "typing test") || strings.Contains(held, "new message") {
+	if strings.Contains(held, "typing test") || strings.Contains(held, fakeReminderStart) {
 		t.Fatalf("reminder typed while a person was typing: %q", held)
 	}
-	if rec := env.told(t, env.projectDir("typehold"), agent, 95); rec != nil {
-		t.Fatalf("claimed while a person was typing: %+v", rec)
+	if n, ok := mail.notice(agent, 95); ok {
+		t.Fatalf("claimed while a person was typing: %+v", n)
 	}
 
 	agents.waitTyped(t, pid, "typing test", 10*time.Second)
@@ -598,11 +597,11 @@ func TestClosure_TypedTextHoldsNudge(t *testing.T) {
 	env.startMonitor(t, "drafthold")
 
 	time.Sleep(3 * time.Second)
-	if held := agents.typed(t, pid); strings.Contains(held, "draft test") || strings.Contains(held, "new message") {
+	if held := agents.typed(t, pid); strings.Contains(held, "draft test") || strings.Contains(held, fakeReminderStart) {
 		t.Fatalf("reminder typed over a person's unsent text: %q", held)
 	}
-	if rec := env.told(t, env.projectDir("drafthold"), agent, 97); rec != nil {
-		t.Fatalf("claimed while unsent text was on the input line: %+v", rec)
+	if n, ok := mail.notice(agent, 97); ok {
+		t.Fatalf("claimed while unsent text was on the input line: %+v", n)
 	}
 
 	agents.setScreen(t, pid, "cc_input_preview.ansi")
@@ -622,7 +621,7 @@ func assertNoNudge(t *testing.T, env *closureEnv, mail *fakeAgentMail, agents *s
 	if fetches := mail.callsFor("fetch_inbox"); len(fetches) != fetchesBefore {
 		t.Fatalf("the monitor asked Agent Mail for the inbox: %+v", fetches[fetchesBefore:])
 	}
-	if typed := agents.typed(t, pid); strings.Contains(typed, "new message") {
+	if typed := agents.typed(t, pid); strings.Contains(typed, fakeReminderStart) {
 		t.Fatalf("the monitor typed a reminder: %q", typed)
 	}
 	if log := env.monitorLog(t, session); !strings.Contains(log, "Monitoring session '"+session+"'") {
@@ -907,7 +906,7 @@ func TestIdleNudgePoll_HeldThenSent(t *testing.T) {
 	for range 3 {
 		nudger.poll(context.Background())
 	}
-	if fake.count("claim") != 0 || fake.count("send") != 0 {
+	if fake.count("turn-end") != 0 || fake.count("send") != 0 {
 		t.Fatalf("claimed or sent while held: %v", fake.calls)
 	}
 	if held() != 1 {
@@ -995,35 +994,29 @@ func typedTextGuardSends(t *testing.T, typed agent.TypedText, recent, readFails 
 	return fake.count("send") == 1
 }
 
-// fakeNudge is an idle nudger over fakes, with a real state store on a temp
-// file. It records each dependency call in order, such as "fetch BlueLake",
-// "state %1", "claim 71", "record 71", "send %1" and "release 71".
+// fakeNudge is an idle nudger over fakes, with an in-memory Agent Mail that
+// claims and releases as the real one does. It records each dependency call in
+// order, such as "fetch BlueLake", "state %1", "turn-end BlueLake",
+// "record 71", "send %1" and "release [71 72]".
 type fakeNudge struct {
 	t         *testing.T
 	mu        sync.Mutex
 	targets   []nudgeTarget
 	unread    map[string][]agentmail.InboxMessage
+	claims    map[string]map[int]fakeNotice // agent -> message -> claim
 	state     paneNudgeState
-	store     *state.Store
-	failStep  map[string]error // "targets", "fetch", "state", "store", "claim", "send"
+	failStep  map[string]error // "targets", "fetch", "state", "turn-end", "release", "send"
 	failAgent string           // when set, only this agent's steps fail
 	onState   func()
 	calls     []string
 	sent      []string
-	releases  int
-	now       time.Time
+	turnEnds  []agentmail.TurnEndCheckRequest
+	releases  []agentmail.ReleaseNoticesRequest
+	clock     time.Time // each claim is made one second after the last
 }
 
 func newFakeNudge(t *testing.T, targets ...nudgeTarget) *fakeNudge {
 	t.Helper()
-	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatal(err)
-	}
 	if len(targets) == 0 {
 		targets = []nudgeTarget{{PaneID: "%1", AgentType: tmux.AgentClaude, Agent: "BlueLake"}}
 	}
@@ -1031,10 +1024,82 @@ func newFakeNudge(t *testing.T, targets ...nudgeTarget) *fakeNudge {
 		t:        t,
 		targets:  targets,
 		unread:   map[string][]agentmail.InboxMessage{},
+		claims:   map[string]map[int]fakeNotice{},
 		state:    paneNudgeState{Live: true, Idle: true},
-		store:    store,
 		failStep: map[string]error{},
-		now:      time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC),
+		clock:    time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+// claimElsewhere marks a message told by another hook, as a Stop hook that
+// won the claim first leaves it.
+func (f *fakeNudge) claimElsewhere(agent string, id int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.claims[agent] == nil {
+		f.claims[agent] = map[int]fakeNotice{}
+	}
+	f.claims[agent][id] = fakeNotice{ToldBy: agentmail.ToldByNtmStopHook, ToldAt: f.clock}
+}
+
+// claimOf returns the claim on one message, if any.
+func (f *fakeNudge) claimOf(agent string, id int) (fakeNotice, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.claims[agent][id]
+	return n, ok
+}
+
+// untold is the agent's mail that no claim covers, as fetch_inbox
+// untold_only lists it.
+func (f *fakeNudge) untold(agent string) []agentmail.InboxMessage {
+	var msgs []agentmail.InboxMessage
+	for _, msg := range f.unread[agent] {
+		if _, told := f.claims[agent][msg.ID]; !told {
+			msgs = append(msgs, msg)
+		}
+	}
+	return msgs
+}
+
+// turnEnd answers as Agent Mail's turn-end check does: it claims every unread,
+// untold message for the agent and announces them, or says nothing_new.
+func (f *fakeNudge) turnEnd(req agentmail.TurnEndCheckRequest) *agentmail.TurnEndCheckResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.turnEnds = append(f.turnEnds, req)
+	agent := req.FallbackAgentName
+	won := unreadMessages(f.untold(agent))
+	if len(won) == 0 {
+		return &agentmail.TurnEndCheckResult{Status: agentmail.TurnEndStatusNothingNew, AgentName: agent}
+	}
+	f.clock = f.clock.Add(time.Second)
+	toldAt := f.clock
+	if f.claims[agent] == nil {
+		f.claims[agent] = map[int]fakeNotice{}
+	}
+	result := &agentmail.TurnEndCheckResult{
+		Status: agentmail.TurnEndStatusReminder, AgentName: agent,
+		Reminder: fakeReminder(agent, req.ProjectKey, won), ToldAt: &toldAt,
+	}
+	for _, msg := range won {
+		f.claims[agent][msg.ID] = fakeNotice{ToldBy: req.ToldBy, ToldAt: toldAt}
+		result.MessageIDs = append(result.MessageIDs, int64(msg.ID))
+		result.Messages = append(result.Messages, agentmail.TurnEndMessage{ID: int64(msg.ID), Sender: msg.From, Subject: msg.Subject})
+	}
+	return result
+}
+
+// release undoes the claims that match the agent, told_by and told_at, as
+// Agent Mail's release does.
+func (f *fakeNudge) release(req agentmail.ReleaseNoticesRequest) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.releases = append(f.releases, req)
+	for _, id := range req.MessageIDs {
+		if n, ok := f.claims[req.AgentName][int(id)]; ok && n.ToldBy == req.ToldBy && n.ToldAt.Equal(req.ToldAt) {
+			delete(f.claims[req.AgentName], int(id))
+		}
 	}
 }
 
@@ -1059,45 +1124,6 @@ func (f *fakeNudge) fail(step, agent string) error {
 	return nil
 }
 
-// fakeNudgeStore is the real store with claims that can fail on demand.
-type fakeNudgeStore struct{ f *fakeNudge }
-
-func (s fakeNudgeStore) ClaimToldRecord(rec state.ToldRecord) (bool, error) {
-	s.f.note(fmt.Sprintf("claim %d", rec.MessageID))
-	if err := s.f.fail("claim", rec.AgentName); err != nil {
-		return false, err
-	}
-	return s.f.store.ClaimToldRecord(rec)
-}
-
-func (s fakeNudgeStore) ReleaseToldRecord(rec state.ToldRecord) error {
-	s.f.note(fmt.Sprintf("release %d", rec.MessageID))
-	s.f.mu.Lock()
-	s.f.releases++
-	s.f.mu.Unlock()
-	return s.f.store.ReleaseToldRecord(rec)
-}
-
-func (s fakeNudgeStore) SnoozedMessages(project, agent string, now time.Time) (active, ended []state.SnoozedMessage, err error) {
-	return s.f.store.SnoozedMessages(project, agent, now)
-}
-
-func (s fakeNudgeStore) ClaimEndedSnooze(snooze state.SnoozedMessage, rec state.ToldRecord) (*state.EndedSnoozeClaim, error) {
-	s.f.note(fmt.Sprintf("claim %d", rec.MessageID))
-	if err := s.f.fail("claim", rec.AgentName); err != nil {
-		return nil, err
-	}
-	return s.f.store.ClaimEndedSnooze(snooze, rec)
-}
-
-func (s fakeNudgeStore) ReleaseEndedSnoozeClaim(c *state.EndedSnoozeClaim) error {
-	s.f.note(fmt.Sprintf("release %d", c.Told.MessageID))
-	s.f.mu.Lock()
-	s.f.releases++
-	s.f.mu.Unlock()
-	return s.f.store.ReleaseEndedSnoozeClaim(c)
-}
-
 func (f *fakeNudge) nudger() *idleNudger {
 	return newIdleNudger(idleNudgeDeps{
 		ProjectKey: "/proj",
@@ -1115,7 +1141,7 @@ func (f *fakeNudge) nudger() *idleNudger {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			return append([]agentmail.InboxMessage(nil), f.unread[agent]...), nil
+			return f.untold(agent), nil
 		},
 		PaneState: func(_ context.Context, target nudgeTarget) (paneNudgeState, error) {
 			f.note("state " + target.PaneID)
@@ -1129,14 +1155,29 @@ func (f *fakeNudge) nudger() *idleNudger {
 			defer f.mu.Unlock()
 			return f.state, nil
 		},
-		Store: func() (idleNudgeStore, error) {
-			if err := f.fail("store", ""); err != nil {
+		TurnEnd: func(_ context.Context, target nudgeTarget) (*agentmail.TurnEndCheckResult, error) {
+			f.note("turn-end " + target.Agent)
+			if err := f.fail("turn-end", target.Agent); err != nil {
 				return nil, err
 			}
-			return fakeNudgeStore{f}, nil
+			return f.turnEnd(agentmail.TurnEndCheckRequest{
+				ProjectKey: "/proj", Tool: nudgeTool(target.AgentType),
+				FallbackAgentName: target.Agent, ToldBy: agentmail.ToldByNtmIdleNudge,
+			}), nil
+		},
+		Release: func(_ context.Context, target nudgeTarget, claim *agentmail.TurnEndCheckResult) error {
+			f.note(fmt.Sprintf("release %v", claim.MessageIDs))
+			if err := f.fail("release", target.Agent); err != nil {
+				return err
+			}
+			f.release(agentmail.ReleaseNoticesRequest{
+				ProjectKey: "/proj", AgentName: claim.AgentName, ToldBy: agentmail.ToldByNtmIdleNudge,
+				ToldAt: *claim.ToldAt, MessageIDs: claim.MessageIDs,
+			})
+			return nil
 		},
 		Record: func(agent string, msg agentmail.InboxMessage) {
-			f.note(fmt.Sprintf("record %d", msg.ID))
+			f.note(fmt.Sprintf("record %d %s %s: %s", msg.ID, agent, msg.From, msg.Subject))
 		},
 		Send: func(target nudgeTarget, text string) error {
 			f.note("send " + target.PaneID)
@@ -1148,7 +1189,6 @@ func (f *fakeNudge) nudger() *idleNudger {
 			f.sent = append(f.sent, target.PaneID+": "+text)
 			return nil
 		},
-		Now: func() time.Time { return f.now },
 	})
 }
 
@@ -1182,12 +1222,12 @@ func TestIdleNudgePoll_BusyThenIdle(t *testing.T) {
 	nudger := fake.nudger()
 
 	nudger.poll(context.Background())
-	if fake.count("send") != 0 || fake.count("claim") != 0 || fake.count("record") != 0 {
+	if fake.count("send") != 0 || fake.count("turn-end") != 0 || fake.count("record") != 0 {
 		t.Fatalf("busy: %v", fake.calls)
 	}
 	fake.state.Idle = true
 	nudger.poll(context.Background())
-	if fake.count("send") != 1 || fake.count("claim") != 2 {
+	if fake.count("send") != 1 || fake.count("turn-end") != 1 {
 		t.Fatalf("idle: %v", fake.calls)
 	}
 	if sent := fake.lastSent(); !strings.Contains(sent, "from RedStone: first") || !strings.Contains(sent, "from RedStone: second") {
@@ -1228,8 +1268,12 @@ func TestIdleNudgePoll_BusyIdleProperty(t *testing.T) {
 	})
 }
 
-// Behavior 8: claims come after the idle and live checks, and mail that
-// arrives after the fetch waits for the next poll.
+// Loop 8, Behavior 15: the nudge learns there is mail from fetch_inbox
+// untold_only, checks the pane, then claims through one turn-end check as
+// ntm_idle_nudge, records a feed event per told message with Agent Mail's
+// sender and subject, and types Agent Mail's reminder text. Agent Mail claims
+// what it can announce when the check runs, so mail that arrives after the
+// fetch is in the same reminder, and the next poll has nothing to type.
 func TestIdleNudgePoll_Order(t *testing.T) {
 	fake := newFakeNudge(t)
 	fake.addUnread("BlueLake", 71, "first")
@@ -1243,42 +1287,120 @@ func TestIdleNudgePoll_Order(t *testing.T) {
 	}
 	nudger := fake.nudger()
 	nudger.poll(context.Background())
-	want := []string{"targets", "fetch BlueLake", "state %1", "claim 71", "claim 72", "record 71", "record 72", "send %1"}
+	want := []string{"targets", "fetch BlueLake", "state %1", "turn-end BlueLake",
+		"record 71 BlueLake RedStone: first", "record 72 BlueLake RedStone: second", "record 73 BlueLake RedStone: late", "send %1"}
 	if !slices.Equal(fake.calls, want) {
 		t.Fatalf("order = %v, want %v", fake.calls, want)
 	}
-	if strings.Contains(fake.lastSent(), "late") {
-		t.Fatal("a message added after the fetch went into this reminder")
+	if len(fake.turnEnds) != 1 {
+		t.Fatalf("turn-end checks = %+v, want 1", fake.turnEnds)
 	}
+	if req := fake.turnEnds[0]; req.ToldBy != agentmail.ToldByNtmIdleNudge || req.FallbackAgentName != "BlueLake" ||
+		req.Tool != "claude" || req.ProjectKey != "/proj" {
+		t.Fatalf("turn-end request = %+v", req)
+	}
+	if sent := fake.lastSent(); sent != "%1: "+fakeReminder("BlueLake", "/proj", fake.unread["BlueLake"]) {
+		t.Fatalf("sent %q, want Agent Mail's reminder text", sent)
+	}
+	for _, id := range []int{71, 72, 73} {
+		if n, ok := fake.claimOf("BlueLake", id); !ok || n.ToldBy != agentmail.ToldByNtmIdleNudge {
+			t.Fatalf("claim on %d = %+v, %v; want ntm_idle_nudge", id, n, ok)
+		}
+	}
+	callsBefore := len(fake.calls)
 	nudger.poll(context.Background())
-	if sent := fake.lastSent(); !strings.Contains(sent, "late") || strings.Contains(sent, "first") {
-		t.Fatalf("next poll sent %q, want only the late message", sent)
+	if got := fake.calls[callsBefore:]; !slices.Equal(got, []string{"targets", "fetch BlueLake"}) {
+		t.Fatalf("next poll = %v, want only the targets and an empty fetch", got)
 	}
 }
 
-// Behavior 9: a failed send releases the claims, and the next poll retries.
+// Loop 8, Behavior 15: with a Codex pane, the turn-end check names codex.
+func TestIdleNudgePoll_CodexTool(t *testing.T) {
+	fake := newFakeNudge(t, nudgeTarget{PaneID: "%2", AgentType: tmux.AgentCodex, Agent: "GreenCastle"})
+	fake.addUnread("GreenCastle", 81, "for green")
+	fake.nudger().poll(context.Background())
+	if len(fake.turnEnds) != 1 || fake.turnEnds[0].Tool != "codex" {
+		t.Fatalf("turn-end checks = %+v, want one for codex", fake.turnEnds)
+	}
+}
+
+// Loop 8, Behavior 15: when another hook claimed the mail between the fetch
+// and the check, Agent Mail answers nothing_new, and the nudge types and
+// records nothing.
+func TestIdleNudgePoll_OtherHookWonTypesNothing(t *testing.T) {
+	fake := newFakeNudge(t)
+	fake.addUnread("BlueLake", 71, "first")
+	fake.onState = func() { fake.claimElsewhere("BlueLake", 71) }
+	fake.nudger().poll(context.Background())
+	if fake.count("turn-end") != 1 || fake.count("send") != 0 || fake.count("record") != 0 || fake.count("release") != 0 {
+		t.Fatalf("calls = %v; want one check, then nothing", fake.calls)
+	}
+	if n, _ := fake.claimOf("BlueLake", 71); n.ToldBy != agentmail.ToldByNtmStopHook {
+		t.Fatalf("claim on 71 = %+v; the other hook's claim must stay", n)
+	}
+}
+
+// Loop 8, Behavior 15: a failed send releases the claim with the answer's ids
+// and told_at, so the messages are untold again, and the next poll checks
+// again and types them.
 func TestIdleNudgePoll_SendFailureReleases(t *testing.T) {
+	logs := captureNudgeLogs(t)
 	fake := newFakeNudge(t)
 	fake.addUnread("BlueLake", 71, "first")
 	fake.addUnread("BlueLake", 72, "second")
 	fake.failStep["send"] = errors.New("tmux gone")
 	nudger := fake.nudger()
 	nudger.poll(context.Background())
-	if fake.releases != 2 {
-		t.Fatalf("releases = %d, want 2: %v", fake.releases, fake.calls)
+	if len(fake.releases) != 1 {
+		t.Fatalf("releases = %+v, want 1: %v", fake.releases, fake.calls)
+	}
+	rel := fake.releases[0]
+	firstClaim := fake.clock
+	if rel.ToldBy != agentmail.ToldByNtmIdleNudge || rel.AgentName != "BlueLake" || !rel.ToldAt.Equal(firstClaim) ||
+		!slices.Equal(rel.MessageIDs, []int64{71, 72}) {
+		t.Fatalf("release = %+v, want ntm_idle_nudge, BlueLake, %s, [71 72]", rel, firstClaim)
+	}
+	if _, ok := fake.claimOf("BlueLake", 71); ok {
+		t.Fatal("message 71 is still claimed after the release")
+	}
+	if !strings.Contains(logs.String(), "idle nudge: send reminder failed") {
+		t.Fatalf("send failure not logged:\n%s", logs.String())
 	}
 	delete(fake.failStep, "send")
-	fake.now = fake.now.Add(time.Second)
 	nudger.poll(context.Background())
-	if sent := fake.lastSent(); !strings.Contains(sent, "You have 2 new messages") {
+	if fake.count("turn-end") != 2 {
+		t.Fatalf("the next poll didn't check again: %v", fake.calls)
+	}
+	if sent := fake.lastSent(); !strings.Contains(sent, "Agent Mail has 2 for BlueLake") {
 		t.Fatalf("retry sent %q", sent)
 	}
 }
 
+// Loop 8, Behavior 15: a release that fails is logged, and the claim stays,
+// so no later poll types the messages again.
+func TestIdleNudgePoll_ReleaseFailureLogged(t *testing.T) {
+	logs := captureNudgeLogs(t)
+	fake := newFakeNudge(t)
+	fake.addUnread("BlueLake", 71, "first")
+	fake.failStep["send"] = errors.New("tmux gone")
+	fake.failStep["release"] = errors.New("agent mail down")
+	nudger := fake.nudger()
+	nudger.poll(context.Background())
+	if !strings.Contains(logs.String(), "idle nudge: release claim failed") || !strings.Contains(logs.String(), "agent mail down") {
+		t.Fatalf("release failure not logged:\n%s", logs.String())
+	}
+	delete(fake.failStep, "send")
+	nudger.poll(context.Background())
+	if fake.count("send") != 1 {
+		t.Fatalf("typed after a claim that couldn't be released: %v", fake.calls)
+	}
+}
+
 // Behavior 11: each failure is logged, nothing is typed for that agent, the
-// other agent is still nudged, and the next poll works once it clears.
+// other agent is still nudged, and the next poll works once it clears. No
+// failure leaves a claim.
 func TestIdleNudgePoll_Failures(t *testing.T) {
-	for _, step := range []string{"fetch", "state", "store", "claim"} {
+	for _, step := range []string{"fetch", "state", "turn-end"} {
 		t.Run(step, func(t *testing.T) {
 			logs := captureNudgeLogs(t)
 			fake := newFakeNudge(t,
@@ -1288,9 +1410,7 @@ func TestIdleNudgePoll_Failures(t *testing.T) {
 			fake.addUnread("BlueLake", 72, "second")
 			fake.addUnread("GreenCastle", 81, "for green")
 			fake.failStep[step] = errors.New("injected " + step + " failure")
-			if step != "store" {
-				fake.failAgent = "BlueLake"
-			}
+			fake.failAgent = "BlueLake"
 			nudger := fake.nudger()
 			nudger.poll(context.Background())
 
@@ -1299,24 +1419,97 @@ func TestIdleNudgePoll_Failures(t *testing.T) {
 					t.Fatalf("%s failure: BlueLake was nudged: %q", step, sent)
 				}
 			}
-			if step != "store" && !strings.HasPrefix(fake.lastSent(), "%2") {
+			if !strings.HasPrefix(fake.lastSent(), "%2") {
 				t.Fatalf("%s failure stopped GreenCastle's nudge: %v", step, fake.calls)
 			}
 			if !strings.Contains(logs.String(), "idle nudge") || !strings.Contains(logs.String(), "injected "+step+" failure") {
 				t.Fatalf("no warning for the %s failure:\n%s", step, logs.String())
 			}
-			if rec, _ := fake.store.GetToldRecord("/proj", "BlueLake", 71); rec != nil {
-				t.Fatalf("%s failure left a claim: %+v", step, rec)
+			if n, ok := fake.claimOf("BlueLake", 71); ok {
+				t.Fatalf("%s failure left a claim: %+v", step, n)
 			}
 
 			delete(fake.failStep, step)
-			fake.now = fake.now.Add(time.Second)
 			nudger.poll(context.Background())
 			if fake.count("send %1") == 0 {
 				t.Fatalf("after the %s failure cleared, BlueLake wasn't nudged: %v", step, fake.calls)
 			}
 		})
 	}
+}
+
+// nudgeOrderViolations runs polls over drawn pane states, mail and send
+// failures, and lists every break of the nudge's order: a turn-end check (a
+// claim) while the pane was busy, not live or a person was typing; a send
+// without a claim from this poll, or of text other than the claim's; and a
+// claim the nudge kept without typing it.
+func nudgeOrderViolations(rt *rapid.T, t *testing.T) []string {
+	fake := newFakeNudge(t)
+	var violations []string
+	var claim *agentmail.TurnEndCheckResult // this poll's claim, if any
+	deps := fake.nudger().deps
+	turnEnd := deps.TurnEnd
+	deps.TurnEnd = func(ctx context.Context, target nudgeTarget) (*agentmail.TurnEndCheckResult, error) {
+		if s := fake.state; !s.Live || !s.Idle || humanTypingGuardHolds(s) {
+			violations = append(violations, fmt.Sprintf("claimed with pane %+v", s))
+		}
+		result, err := turnEnd(ctx, target)
+		if err == nil && result.Status == agentmail.TurnEndStatusReminder {
+			claim = result
+		}
+		return result, err
+	}
+	send := deps.Send
+	deps.Send = func(target nudgeTarget, text string) error {
+		if claim == nil || text != claim.Reminder {
+			violations = append(violations, fmt.Sprintf("sent %q without its claim", text))
+		}
+		return send(target, text)
+	}
+	nudger := newIdleNudger(deps)
+	nextID := 100
+	polls := rapid.IntRange(1, 12).Draw(rt, "polls")
+	for i := range polls {
+		for range rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("new-%d", i)) {
+			nextID++
+			fake.addUnread("BlueLake", nextID, fmt.Sprintf("m%d", nextID))
+		}
+		fake.state = paneNudgeState{
+			Live:                rapid.Bool().Draw(rt, fmt.Sprintf("live-%d", i)),
+			Idle:                rapid.Bool().Draw(rt, fmt.Sprintf("idle-%d", i)),
+			RecentHumanActivity: rapid.Bool().Draw(rt, fmt.Sprintf("keys-%d", i)),
+			TypedText:           rapid.SampledFrom([]agent.TypedText{agent.TypedTextUnknown, agent.TypedTextAbsent, agent.TypedTextPresent}).Draw(rt, fmt.Sprintf("typed-%d", i)),
+		}
+		delete(fake.failStep, "send")
+		if rapid.Bool().Draw(rt, fmt.Sprintf("send-fails-%d", i)) {
+			fake.failStep["send"] = errors.New("tmux gone")
+		}
+		claim = nil
+		nudger.poll(context.Background())
+	}
+	// Every message the nudge still holds a claim on reached the pane.
+	for id, n := range fake.claims["BlueLake"] {
+		if n.ToldBy != agentmail.ToldByNtmIdleNudge {
+			continue
+		}
+		typed := slices.ContainsFunc(fake.sent, func(s string) bool { return strings.Contains(s, fmt.Sprintf("[#%d]", id)) })
+		if !typed {
+			violations = append(violations, fmt.Sprintf("message %d claimed but never typed", id))
+		}
+	}
+	return violations
+}
+
+// Loop 8, Behavior 15 property: over any run of polls, pane states, new mail
+// and send failures, the nudge never claims while a person is typing (or the
+// pane is busy or has no agent), never types without this poll's claim, and
+// keeps no claim it didn't type.
+func TestIdleNudgePoll_ClaimOrderProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		if violations := nudgeOrderViolations(rt, t); len(violations) > 0 {
+			rt.Fatalf("order broken: %q", violations)
+		}
+	})
 }
 
 // Behavior 11: a failure listing targets is logged, and the next poll works.
@@ -1339,70 +1532,6 @@ func TestIdleNudgePoll_TargetsFailure(t *testing.T) {
 
 // A reminder that was sent is logged once, with its pane, agent and messages,
 // so the monitor's log shows what it did, not only what it skipped.
-// Loop 6, Behavior 11: the nudge claims new mail with a told record and an
-// ended snooze with ClaimEndedSnooze, in one reminder, and a failed send puts
-// both back.
-func TestIdleNudgePoll_EndedSnoozeClaimAndRelease(t *testing.T) {
-	fake := newFakeNudge(t)
-	fake.addUnread("BlueLake", 51, "new")
-	seedEndedSnooze(t, fake.store, "/proj", "BlueLake", 53, "GreenCastle", "come back", fake.now)
-	fake.failStep["send"] = errors.New("tmux gone")
-	nudger := fake.nudger()
-
-	nudger.poll(context.Background())
-	if rec, _ := fake.store.GetToldRecord("/proj", "BlueLake", 51); rec != nil {
-		t.Fatalf("a failed send left the told record for 51: %+v", rec)
-	}
-	if _, ended, _ := fake.store.SnoozedMessages("/proj", "BlueLake", fake.now); len(ended) != 1 || ended[0].MessageID != 53 {
-		t.Fatalf("a failed send didn't restore the snooze: %+v", ended)
-	}
-
-	delete(fake.failStep, "send")
-	nudger.poll(context.Background())
-	sent := fake.lastSent()
-	if !strings.Contains(sent, "[#51] from RedStone: new") || !strings.Contains(sent, "[#53] from GreenCastle: come back") ||
-		!strings.Contains(sent, "You have 2 new messages") {
-		t.Fatalf("sent = %q; want one reminder with both", sent)
-	}
-	if rec, _ := fake.store.GetToldRecord("/proj", "BlueLake", 53); rec == nil || rec.ToldBy != state.ToldByIdleNudge {
-		t.Fatalf("told record for 53 = %+v", rec)
-	}
-	nudger.poll(context.Background())
-	if fake.count("send") != 2 {
-		t.Fatalf("the next poll sent again: %v", fake.calls)
-	}
-}
-
-// Loop 6, Behavior 15: an ended snooze returns even if Agent Mail lists the
-// message as read, or no longer lists it.
-func TestMailToAnnounce_EndedSnoozeIgnoresReadState(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		fetched bool
-	}{{"listed as read", true}, {"no longer listed", false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := newFakeNudge(t)
-			seedEndedSnooze(t, fake.store, "/proj", "BlueLake", 53, "GreenCastle", "come back", fake.now)
-			if tc.fetched {
-				read := agentmail.FlexTime{Time: fake.now.Add(-time.Minute)}
-				fake.unread["BlueLake"] = []agentmail.InboxMessage{{ID: 53, From: "GreenCastle", Subject: "come back", ReadAt: &read}}
-			}
-			fake.nudger().poll(context.Background())
-			if sent := fake.lastSent(); !strings.Contains(sent, "[#53] from GreenCastle: come back") {
-				t.Fatalf("sent = %q; want the returned message", sent)
-			}
-		})
-	}
-	// A read message with no snooze stays out, as before.
-	fake := newFakeNudge(t)
-	read := agentmail.FlexTime{Time: fake.now}
-	fake.unread["BlueLake"] = []agentmail.InboxMessage{{ID: 54, Subject: "already read", ReadAt: &read}}
-	fake.nudger().poll(context.Background())
-	if fake.count("send") != 0 {
-		t.Fatalf("sent a read, unsnoozed message: %v", fake.calls)
-	}
-}
-
 func TestIdleNudgePoll_SentIsLogged(t *testing.T) {
 	logs := captureNudgeLogs(t)
 	fake := newFakeNudge(t)
@@ -1433,7 +1562,7 @@ func TestIdleNudgePoll_NotLiveLoggedOnce(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		nudger.poll(context.Background())
 	}
-	if fake.count("claim") != 0 || fake.count("send") != 0 {
+	if fake.count("turn-end") != 0 || fake.count("send") != 0 {
 		t.Fatalf("calls = %v", fake.calls)
 	}
 	if n := strings.Count(logs.String(), "no agent running in pane"); n != 1 {
@@ -1527,7 +1656,7 @@ func TestClosure_CodexToldOnceAcrossHookAndNudge(t *testing.T) {
 	env.startMonitor(t, "codonce")
 	time.Sleep(3 * time.Second)
 	// Spawn's own first prompt is typed at launch; no reminder may follow it.
-	if typed := agents.typed(t, pid); strings.Contains(typed, "deploy plan") || strings.Contains(typed, "new message") {
+	if typed := agents.typed(t, pid); strings.Contains(typed, "deploy plan") || strings.Contains(typed, fakeReminderStart) {
 		t.Fatalf("typed a reminder into a busy Codex agent: %q", typed)
 	}
 	got := assertCodexStopOutput(t, runCodexStopHook(t, env, "codonce", agent))
