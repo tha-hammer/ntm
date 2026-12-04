@@ -249,6 +249,9 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if opts.IncludeBodies {
 		args["include_bodies"] = true
 	}
+	if opts.AnnounceableOnly {
+		args["announceable_only"] = true
+	}
 
 	c.attachRegistrationToken(args)
 	result, err := c.callTool(ctx, "fetch_inbox", args)
@@ -1026,6 +1029,88 @@ func (c *Client) sendOverseerMessageHTTP(ctx context.Context, opts OverseerMessa
 	}
 
 	return &result, nil
+}
+
+// NoticeImportBatchSize is the most records Agent Mail takes in one
+// POST /reminders/import.
+const NoticeImportBatchSize = 500
+
+// ImportNotices hands Agent Mail the notices ntm recorded, so it doesn't tell
+// an agent again about a message ntm already told it about, and it keeps ntm's
+// snoozes. It sends NoticeImportBatchSize records per request and adds up the
+// answers; a failure's Index is the record's position in records. Agent Mail
+// never overwrites a notice it has, so sending a record again is safe. The
+// first request that fails ends the import with its error.
+func (c *Client) ImportNotices(ctx context.Context, records []NoticeImportRecord) (*NoticeImportResult, error) {
+	total := &NoticeImportResult{Failed: []NoticeImportFailure{}}
+	for start := 0; start < len(records); start += NoticeImportBatchSize {
+		batch := records[start:min(start+NoticeImportBatchSize, len(records))]
+		var answer NoticeImportResult
+		body := struct {
+			Records []NoticeImportRecord `json:"records"`
+		}{batch}
+		if err := c.postJSON(ctx, "reminders/import", "/reminders/import", body, &answer); err != nil {
+			return nil, err
+		}
+		total.Imported += answer.Imported
+		total.Skipped += answer.Skipped
+		for _, failure := range answer.Failed {
+			failure.Index += start
+			total.Failed = append(total.Failed, failure)
+		}
+	}
+	return total, nil
+}
+
+// TurnEndCheck asks Agent Mail for an agent's turn-end reminder. Agent Mail
+// claims what it announces with req.ToldBy, so each message is told once
+// whichever hook asks.
+func (c *Client) TurnEndCheck(ctx context.Context, req TurnEndCheckRequest) (*TurnEndCheckResult, error) {
+	var result TurnEndCheckResult
+	if err := c.postJSON(ctx, "reminders/turn-end", "/reminders/turn-end", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// ReleaseNotices undoes a claim the caller made with TurnEndCheck but could
+// not deliver, so the next check announces those messages again. Agent Mail
+// releases only notices that match the agent, ToldBy and ToldAt.
+func (c *Client) ReleaseNotices(ctx context.Context, req ReleaseNoticesRequest) (*ReleaseNoticesResult, error) {
+	var result ReleaseNoticesResult
+	if err := c.postJSON(ctx, "reminders/release", "/reminders/release", req, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// SnoozeMessage defers one of the agent's messages until a time, through
+// Agent Mail's snooze_message tool, and returns the time Agent Mail saved.
+// Agent Mail's reminders skip the message until then and announce it once
+// after. Agent Mail's own error text (a past time, a message not addressed to
+// the agent) comes back inside the APIError.
+func (c *Client) SnoozeMessage(ctx context.Context, projectKey, agentName string, messageID int64, until time.Time) (time.Time, error) {
+	args := map[string]interface{}{
+		"project_key": projectKey,
+		"agent_name":  agentName,
+		"message_id":  messageID,
+		"until":       until.UTC().Format(time.RFC3339),
+	}
+	c.attachRegistrationToken(args)
+	result, err := c.callTool(ctx, "snooze_message", args)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var saved struct {
+		SnoozedUntil time.Time `json:"snoozed_until"`
+	}
+	if err := json.Unmarshal(result, &saved); err != nil {
+		return time.Time{}, NewAPIError("snooze_message", 0, err)
+	}
+	if saved.SnoozedUntil.IsZero() {
+		return time.Time{}, NewAPIError("snooze_message", 0, fmt.Errorf("no snoozed_until in the answer"))
+	}
+	return saved.SnoozedUntil.UTC(), nil
 }
 
 // ListProjectAgents lists all agents registered in a project.

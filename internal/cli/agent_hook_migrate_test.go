@@ -536,7 +536,7 @@ func TestClosure_MigratedRepoPlainSessionTold(t *testing.T) {
 	if d := parseStopDecision(t, out); d.Decision != "block" || !strings.Contains(d.Reason, "[#61] from RedStone: migrated repo") {
 		t.Fatalf("plain session's turn end = %q", out)
 	}
-	assertFetchesUsed(t, mail, 1, repo, "BlueLake", token)
+	assertTurnEndsUsed(t, mail, 1, repo, "BlueLake")
 	if again := env.runShell(t, repo, command, input, asNtm...); again != "" {
 		t.Fatalf("second turn end printed %q", again)
 	}

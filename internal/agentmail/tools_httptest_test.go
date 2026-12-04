@@ -3,6 +3,7 @@ package agentmail
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1329,6 +1330,47 @@ func TestFetchInbox_WithAllOptions(t *testing.T) {
 	if receivedArgs["since_ts"] == nil {
 		t.Error("expected since_ts to be set")
 	}
+	if _, set := receivedArgs["announceable_only"]; set {
+		t.Errorf("announceable_only = %v, want it left out when not asked for", receivedArgs["announceable_only"])
+	}
+}
+
+// Loop 8, Behavior 24: AnnounceableOnly asks fetch_inbox for only the
+// messages the turn-end check would announce now (untold and not snoozed
+// inside the age cutoff, or returning from an ended snooze), and decodes each
+// message's snoozed_until.
+func TestFetchInbox_AnnounceableOnly(t *testing.T) {
+	t.Parallel()
+
+	var receivedArgs map[string]interface{}
+	server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
+		"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
+			receivedArgs = args
+			return map[string]interface{}{"result": []map[string]any{
+				{"id": 3, "subject": "new", "from": "RedStone", "snoozed_until": "2030-01-02T03:04:05+00:00"},
+			}}, nil
+		},
+	}))
+	defer server.Close()
+
+	msgs, err := NewClient(WithBaseURL(server.URL+"/")).FetchInbox(context.Background(), FetchInboxOptions{
+		ProjectKey: "/test", AgentName: "BlueLake", AnnounceableOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].ID != 3 {
+		t.Fatalf("msgs = %+v, want message 3", msgs)
+	}
+	if msgs[0].SnoozedUntil == nil || !msgs[0].SnoozedUntil.Equal(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Fatalf("snoozed_until = %v, want 2030-01-02T03:04:05Z", msgs[0].SnoozedUntil)
+	}
+	if receivedArgs["announceable_only"] != true {
+		t.Fatalf("announceable_only = %v, want true", receivedArgs["announceable_only"])
+	}
+	if _, set := receivedArgs["untold_only"]; set {
+		t.Fatalf("untold_only = %v, want it never sent", receivedArgs["untold_only"])
+	}
 }
 
 func TestCallTool_ServerDown(t *testing.T) {
@@ -1520,5 +1562,396 @@ func TestNewClient_EnvURLNoTrailingSlash(t *testing.T) {
 	c := NewClient()
 	if c.baseURL != "http://envhost:9999/mcp/" {
 		t.Errorf("baseURL = %q, want http://envhost:9999/mcp/", c.baseURL)
+	}
+}
+
+// importCall is one POST /reminders/import the fake server saw.
+type importCall struct {
+	Path, Auth string
+	Records    []map[string]interface{}
+}
+
+// Loop 8, Behavior 6: ImportNotices sends 500 records per request with the
+// bearer token, sums the counts, and numbers failures as the caller does.
+func TestImportNotices_BatchesAndSums(t *testing.T) {
+	var calls []importCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		var body struct {
+			Records []map[string]interface{} `json:"records"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		calls = append(calls, importCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Records: body.Records})
+		w.Header().Set("Content-Type", "application/json")
+		switch len(calls) {
+		case 1:
+			_, _ = w.Write([]byte(`{"imported":500,"skipped":0,"failed":[]}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"imported":498,"skipped":1,"failed":[{"index":3,"reason":"unknown_agent"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"imported":0,"skipped":200,"failed":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	toldAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	until := toldAt.Add(time.Hour)
+	records := make([]NoticeImportRecord, 1200)
+	for i := range records {
+		records[i] = NoticeImportRecord{ProjectKey: "/p", AgentName: "BlueLake", MessageID: int64(i + 1)}
+	}
+	records[0].ToldAt, records[0].ToldBy = &toldAt, "ntm_stop_hook"
+	records[1].SnoozedUntil = &until
+
+	c := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret"))
+	got, err := c.ImportNotices(context.Background(), records)
+	if err != nil {
+		t.Fatalf("ImportNotices: %v", err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("requests = %d, want 3", len(calls))
+	}
+	for i, want := range []int{500, 500, 200} {
+		if calls[i].Path != "/reminders/import" || calls[i].Auth != "Bearer secret" || len(calls[i].Records) != want {
+			t.Errorf("request %d: path %q, auth %q, %d records; want /reminders/import, Bearer secret, %d",
+				i, calls[i].Path, calls[i].Auth, len(calls[i].Records), want)
+		}
+	}
+	if first := calls[1].Records[0]["message_id"]; first != float64(501) {
+		t.Errorf("second batch starts at message %v, want 501", first)
+	}
+	sent := calls[0].Records
+	if sent[0]["told_at"] != "2026-11-30T12:00:00Z" || sent[0]["told_by"] != "ntm_stop_hook" || sent[0]["project_key"] != "/p" || sent[0]["agent_name"] != "BlueLake" {
+		t.Errorf("first record = %v", sent[0])
+	}
+	if _, has := sent[0]["snoozed_until"]; has {
+		t.Errorf("record without a snooze sends snoozed_until: %v", sent[0])
+	}
+	for _, key := range []string{"told_at", "told_by"} {
+		if _, has := sent[1][key]; has {
+			t.Errorf("record without a told time sends %s: %v", key, sent[1])
+		}
+	}
+	if sent[1]["snoozed_until"] != "2026-11-30T13:00:00Z" {
+		t.Errorf("second record = %v", sent[1])
+	}
+	if got.Imported != 998 || got.Skipped != 201 || len(got.Failed) != 1 ||
+		got.Failed[0] != (NoticeImportFailure{Index: 503, Reason: "unknown_agent"}) {
+		t.Errorf("result = %+v, want 998 imported, 201 skipped, failure at 503", got)
+	}
+}
+
+func TestImportNotices_Empty(t *testing.T) {
+	c := NewClient(WithBaseURL("http://127.0.0.1:1/mcp/"))
+	got, err := c.ImportNotices(context.Background(), nil)
+	if err != nil || got.Imported != 0 || got.Skipped != 0 || got.Failed == nil || len(got.Failed) != 0 {
+		t.Fatalf("ImportNotices(nil) = %+v, %v; want zero counts, an empty failure list and no request", got, err)
+	}
+}
+
+func TestImportNotices_Errors(t *testing.T) {
+	records := []NoticeImportRecord{{ProjectKey: "/p", AgentName: "BlueLake", MessageID: 1}}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{"wrong token", http.StatusUnauthorized, ErrUnauthorized},
+		{"server error", http.StatusInternalServerError, ErrServerUnavailable},
+		{"bad gateway", http.StatusBadGateway, ErrServerUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			_, err := NewClient(WithBaseURL(srv.URL+"/mcp/")).ImportNotices(context.Background(), records)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.Operation != "reminders/import" || apiErr.StatusCode != tc.status {
+				t.Fatalf("error = %#v, want an APIError for reminders/import with HTTP %d", err, tc.status)
+			}
+		})
+	}
+	t.Run("connection refused", func(t *testing.T) {
+		_, err := NewClient(WithBaseURL("http://127.0.0.1:1/mcp/")).ImportNotices(context.Background(), records)
+		if !errors.Is(err, ErrServerUnavailable) {
+			t.Fatalf("error = %v, want ErrServerUnavailable", err)
+		}
+	})
+}
+
+// restCall is one REST request a fake Agent Mail saw: its path, bearer
+// header and JSON body.
+type restCall struct {
+	Path, Auth string
+	Body       map[string]interface{}
+}
+
+// restFake answers every POST with answer and records it.
+func restFake(t *testing.T, answer string) (*httptest.Server, *[]restCall) {
+	t.Helper()
+	var calls []restCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		var body map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		calls = append(calls, restCall{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: body})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+// Loop 8, Behavior 12: TurnEndCheck posts the turn-end request with the
+// bearer token and decodes a reminder answer, ids and told time included.
+func TestTurnEndCheck_RequestAndReminder(t *testing.T) {
+	srv, calls := restFake(t, `{"status":"reminder","agent_name":"BlueLake","reminder":"You have 2 new messages.","message_ids":[7,9],`+
+		`"messages":[{"id":7,"sender":"RedStone","subject":"plan <draft>\nv2"},{"id":9,"sender":"GreenCastle","subject":""}],`+
+		`"told_at":"2026-12-01T10:00:00.123456Z","settings":{"NO_NAME_NOTICE_RATE":0.1}}`)
+	c := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret"))
+	got, err := c.TurnEndCheck(context.Background(), TurnEndCheckRequest{
+		ProjectKey: "/p", Tool: "codex", SessionID: "s-1", FallbackAgentName: "BlueLake", ToldBy: ToldByNtmStopHook,
+	})
+	if err != nil {
+		t.Fatalf("TurnEndCheck: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("requests = %d, want 1", len(*calls))
+	}
+	call := (*calls)[0]
+	want := map[string]interface{}{"project_key": "/p", "tool": "codex", "session_id": "s-1", "fallback_agent_name": "BlueLake", "told_by": "ntm_stop_hook"}
+	if call.Path != "/reminders/turn-end" || call.Auth != "Bearer secret" || len(call.Body) != len(want) {
+		t.Fatalf("request = %+v, want /reminders/turn-end, Bearer secret, body %v", call, want)
+	}
+	for key, value := range want {
+		if call.Body[key] != value {
+			t.Errorf("body[%s] = %v, want %v", key, call.Body[key], value)
+		}
+	}
+	toldAt := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
+	if got.Status != TurnEndStatusReminder || got.AgentName != "BlueLake" || got.Reminder != "You have 2 new messages." ||
+		len(got.MessageIDs) != 2 || got.MessageIDs[0] != 7 || got.MessageIDs[1] != 9 ||
+		got.ToldAt == nil || !got.ToldAt.Equal(toldAt) || got.Settings["NO_NAME_NOTICE_RATE"] != 0.1 {
+		t.Fatalf("result = %+v", got)
+	}
+	wantMessages := []TurnEndMessage{{ID: 7, Sender: "RedStone", Subject: "plan <draft>\nv2"}, {ID: 9, Sender: "GreenCastle"}}
+	if len(got.Messages) != len(wantMessages) {
+		t.Fatalf("messages = %+v, want %+v", got.Messages, wantMessages)
+	}
+	for i := range wantMessages {
+		if got.Messages[i] != wantMessages[i] {
+			t.Fatalf("message %d = %+v, want %+v (subject raw)", i, got.Messages[i], wantMessages[i])
+		}
+	}
+}
+
+// Loop 8, Behavior 12: optional fields are left out when empty, and the
+// other statuses decode with no ids or time.
+func TestTurnEndCheck_OptionalFieldsAndOtherStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		answer, status, notice string
+	}{
+		{`{"status":"nothing_new","agent_name":"BlueLake","settings":{}}`, TurnEndStatusNothingNew, ""},
+		{`{"status":"disabled","settings":{}}`, TurnEndStatusDisabled, ""},
+		{`{"status":"no_agent","notice":"Name yourself","settings":{}}`, TurnEndStatusNoAgent, "Name yourself"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			srv, calls := restFake(t, tc.answer)
+			got, err := NewClient(WithBaseURL(srv.URL+"/mcp/")).TurnEndCheck(context.Background(), TurnEndCheckRequest{
+				ProjectKey: "/p", Tool: "claude", ToldBy: ToldByNtmIdleNudge,
+			})
+			if err != nil {
+				t.Fatalf("TurnEndCheck: %v", err)
+			}
+			body := (*calls)[0].Body
+			if body["told_by"] != "ntm_idle_nudge" || body["tool"] != "claude" {
+				t.Fatalf("request = %+v", (*calls)[0])
+			}
+			for _, key := range []string{"session_id", "fallback_agent_name"} {
+				if _, has := body[key]; has {
+					t.Errorf("empty %s was sent: %v", key, body)
+				}
+			}
+			if got.Status != tc.status || got.Notice != tc.notice || got.MessageIDs != nil || got.ToldAt != nil {
+				t.Fatalf("result = %+v", got)
+			}
+		})
+	}
+}
+
+// Loop 8, Behavior 12: ReleaseNotices posts the release request with the
+// bearer token and returns how many notices Agent Mail released.
+func TestReleaseNotices_Request(t *testing.T) {
+	srv, calls := restFake(t, `{"released":2}`)
+	toldAt := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
+	got, err := NewClient(WithBaseURL(srv.URL+"/mcp/"), WithToken("secret")).ReleaseNotices(context.Background(), ReleaseNoticesRequest{
+		ProjectKey: "/p", AgentName: "BlueLake", ToldBy: ToldByNtmIdleNudge, ToldAt: toldAt, MessageIDs: []int64{7, 9},
+	})
+	if err != nil {
+		t.Fatalf("ReleaseNotices: %v", err)
+	}
+	call := (*calls)[0]
+	if call.Path != "/reminders/release" || call.Auth != "Bearer secret" || len(call.Body) != 5 ||
+		call.Body["project_key"] != "/p" || call.Body["agent_name"] != "BlueLake" || call.Body["told_by"] != "ntm_idle_nudge" ||
+		call.Body["told_at"] != "2026-12-01T10:00:00.123456Z" {
+		t.Fatalf("request = %+v", call)
+	}
+	if ids, _ := call.Body["message_ids"].([]interface{}); len(ids) != 2 || ids[0] != float64(7) || ids[1] != float64(9) {
+		t.Fatalf("message_ids = %v", call.Body["message_ids"])
+	}
+	if got.Released != 2 {
+		t.Fatalf("result = %+v, want 2 released", got)
+	}
+}
+
+// Loop 8, Behavior 12: both calls map a server that is down or answers 5xx
+// to ErrServerUnavailable, a passed deadline to ErrTimeout, and 401 to
+// ErrUnauthorized.
+func TestTurnEndCheckAndReleaseNotices_Errors(t *testing.T) {
+	calls := map[string]func(c *Client, ctx context.Context) error{
+		"reminders/turn-end": func(c *Client, ctx context.Context) error {
+			_, err := c.TurnEndCheck(ctx, TurnEndCheckRequest{ProjectKey: "/p", Tool: "claude", ToldBy: ToldByNtmStopHook})
+			return err
+		},
+		"reminders/release": func(c *Client, ctx context.Context) error {
+			_, err := c.ReleaseNotices(ctx, ReleaseNoticesRequest{ProjectKey: "/p", AgentName: "BlueLake", ToldBy: ToldByNtmIdleNudge, ToldAt: time.Now(), MessageIDs: []int64{1}})
+			return err
+		},
+	}
+	for op, call := range calls {
+		t.Run(op, func(t *testing.T) {
+			for _, tc := range []struct {
+				status int
+				want   error
+			}{
+				{http.StatusInternalServerError, ErrServerUnavailable},
+				{http.StatusBadGateway, ErrServerUnavailable},
+				{http.StatusUnauthorized, ErrUnauthorized},
+			} {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+				}))
+				err := call(NewClient(WithBaseURL(srv.URL+"/mcp/")), context.Background())
+				srv.Close()
+				var apiErr *APIError
+				if !errors.Is(err, tc.want) || !errors.As(err, &apiErr) || apiErr.Operation != op || apiErr.StatusCode != tc.status {
+					t.Fatalf("HTTP %d: error = %#v, want %v from %s", tc.status, err, tc.want, op)
+				}
+			}
+
+			if err := call(NewClient(WithBaseURL("http://127.0.0.1:1/mcp/")), context.Background()); !errors.Is(err, ErrServerUnavailable) {
+				t.Fatalf("connection refused: error = %v, want ErrServerUnavailable", err)
+			}
+
+			release := make(chan struct{})
+			slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			}))
+			defer slow.Close()
+			defer close(release)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			if err := call(NewClient(WithBaseURL(slow.URL+"/mcp/")), ctx); !errors.Is(err, ErrTimeout) {
+				t.Fatalf("deadline: error = %v, want ErrTimeout", err)
+			}
+		})
+	}
+}
+
+// snoozeToolServer answers snooze_message the way Agent Mail's MCP endpoint
+// does: an MCP tool result envelope holding the saved time, or, when
+// errText is set, an isError envelope with Agent Mail's error text. It
+// records the arguments of every call.
+func snoozeToolServer(t *testing.T, errText string, calls *[]map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		params, _ := req.Params.(map[string]any)
+		if name, _ := params["name"].(string); name != "snooze_message" {
+			t.Errorf("tool = %q, want snooze_message", name)
+		}
+		args, _ := params["arguments"].(map[string]any)
+		*calls = append(*calls, args)
+		result := map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": errText}}}
+		if errText == "" {
+			saved := map[string]any{"message_id": args["message_id"], "snoozed_until": "2030-01-02T03:04:05+00:00"}
+			text, _ := json.Marshal(saved)
+			result = map[string]any{"isError": false, "structuredContent": saved, "content": []map[string]any{{"type": "text", "text": string(text)}}}
+		}
+		raw, _ := json.Marshal(result)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+	}))
+}
+
+// Loop 8, Behavior 19: SnoozeMessage calls snooze_message with the project,
+// agent, message id, the time as RFC3339 UTC and the agent's registration
+// token, and returns the time Agent Mail saved.
+func TestSnoozeMessage_SavesThroughTool(t *testing.T) {
+	t.Parallel()
+	var calls []map[string]any
+	server := snoozeToolServer(t, "", &calls)
+	defer server.Close()
+	c := NewClient(WithBaseURL(server.URL + "/"))
+	c.SetRegistrationToken("/proj", "BlueLake", "tok-blue")
+
+	until := time.Date(2030, 1, 2, 3, 4, 5, 0, time.FixedZone("EST", -5*3600))
+	saved, err := c.SnoozeMessage(context.Background(), "/proj", "BlueLake", 42, until)
+	if err != nil {
+		t.Fatalf("SnoozeMessage: %v", err)
+	}
+	if want := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC); !saved.Equal(want) {
+		t.Fatalf("saved = %v, want Agent Mail's time %v", saved, want)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(calls))
+	}
+	args := calls[0]
+	if args["project_key"] != "/proj" || args["agent_name"] != "BlueLake" || args["message_id"] != float64(42) ||
+		args["until"] != "2030-01-02T08:04:05Z" || args["registration_token"] != "tok-blue" {
+		t.Fatalf("snooze_message args = %v", args)
+	}
+}
+
+// Loop 8, Behaviors 19, 21 and 22: an Agent Mail tool error comes back as an
+// APIError for snooze_message whose text is Agent Mail's, as its MCP endpoint
+// sends it.
+func TestSnoozeMessage_ToolErrorKeepsAgentMailText(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"Error calling tool 'snooze_message': until must be a future ISO-8601 time",
+		"Error calling tool 'snooze_message': message 42 is not addressed to BlueLake",
+		"INVALID_ARGUMENT: until must be a future ISO-8601 time",
+	} {
+		var calls []map[string]any
+		server := snoozeToolServer(t, text, &calls)
+		_, err := NewClient(WithBaseURL(server.URL+"/")).SnoozeMessage(context.Background(), "/proj", "BlueLake", 42, time.Now().Add(time.Hour))
+		server.Close()
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Operation != "snooze_message" {
+			t.Fatalf("error = %#v, want an APIError for snooze_message", err)
+		}
+		if !strings.Contains(err.Error(), text) {
+			t.Fatalf("error = %q, want it to hold Agent Mail's text %q", err, text)
+		}
 	}
 }

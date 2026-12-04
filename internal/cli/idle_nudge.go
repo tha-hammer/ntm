@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,18 +13,23 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
-	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
 
 // The idle nudge: a session's monitor types one reminder into an idle agent's
-// pane when the agent has mail it hasn't been told about. It shares the told
-// record with the Stop hook, so each message is told once, by whichever comes
-// first.
+// pane when the agent has mail it hasn't been told about. Agent Mail keeps who
+// was told what: the nudge claims through its turn-end check, as the Stop
+// hooks do, so each message is told once, by whichever comes first.
 
-// idleNudgeFetchTimeout bounds one Agent Mail fetch, so a slow server can't
-// hold up the other agents in the poll.
-const idleNudgeFetchTimeout = 10 * time.Second
+const (
+	// idleNudgeFetchTimeout bounds one Agent Mail call, so a slow server can't
+	// hold up the other agents in the poll.
+	idleNudgeFetchTimeout = 10 * time.Second
+
+	// idleNudgeFetchLimit is how many untold messages one poll looks at to
+	// learn that an agent has mail.
+	idleNudgeFetchLimit = 50
+)
 
 // nudgeTarget is one agent pane the poll looks at.
 type nudgeTarget struct {
@@ -45,126 +51,22 @@ type paneNudgeState struct {
 	TypedText agent.TypedText
 }
 
-// idleNudgeStore is the part of the state store the nudge uses.
-type idleNudgeStore interface {
-	announceClaimer
-	ReleaseToldRecord(state.ToldRecord) error
-	ReleaseEndedSnoozeClaim(*state.EndedSnoozeClaim) error
-}
-
-// snoozeReader is the part of the state store the snooze filter reads.
-type snoozeReader interface {
-	SnoozedMessages(project, agent string, now time.Time) (active, ended []state.SnoozedMessage, err error)
-}
-
-// announceClaimer is the part of the state store that the hook and the nudge
-// both use to find and claim what to announce.
-type announceClaimer interface {
-	snoozeReader
-	ClaimToldRecord(state.ToldRecord) (bool, error)
-	ClaimEndedSnooze(state.SnoozedMessage, state.ToldRecord) (*state.EndedSnoozeClaim, error)
-}
-
-// announceItem is one message to tell an agent about. ended is set when it is
-// back from a snooze, and then it is claimed with ClaimEndedSnooze.
-type announceItem struct {
-	msg   agentmail.InboxMessage
-	ended *state.SnoozedMessage
-}
-
-func plainAnnounceItems(msgs []agentmail.InboxMessage) []announceItem {
-	items := make([]announceItem, 0, len(msgs))
-	for _, msg := range msgs {
-		items = append(items, announceItem{msg: msg})
-	}
-	return items
-}
-
-// mailToAnnounce is the step the hook and the nudge share between fetching an
-// agent's unread mail and claiming it. It leaves out messages whose snooze is
-// still active, and adds those whose snooze has ended, from the store, with the
-// sender and subject their notice saved. So a returning message doesn't depend
-// on the fetch window, or on Agent Mail's read state, which it doesn't report.
-// Plain mail more than ToldRecordRetention old is left out (tooOldToAnnounce),
-// because Agent Mail never reports it read and its told record may have
-// expired. A message back from a snooze is kept whatever its age.
-// If the snoozes can't be read, the fetched mail is announced as it is, minus
-// what is too old, because a repeat is better than a missed message (Fail Open).
-func mailToAnnounce(store snoozeReader, project, agent string, msgs []agentmail.InboxMessage, now time.Time) []announceItem {
-	active, ended, err := store.SnoozedMessages(project, agent, now)
-	if err != nil {
-		slog.Warn("snoozes not checked", "agent", agent, "project", project, "error", err)
-		return plainAnnounceItems(withoutTooOld(msgs, nil, now))
-	}
-	held := make(map[int64]bool, len(active))
-	for _, s := range active {
-		held[s.MessageID] = true
-	}
-	back := make(map[int64]*state.SnoozedMessage, len(ended))
-	for i := range ended {
-		back[ended[i].MessageID] = &ended[i]
-	}
-	msgs = withoutTooOld(msgs, back, now)
-	items := make([]announceItem, 0, len(msgs)+len(ended))
-	for _, msg := range msgs {
-		id := int64(msg.ID)
-		if held[id] {
-			continue
-		}
-		items = append(items, announceItem{msg: msg, ended: back[id]})
-		delete(back, id)
-	}
-	for i := range ended {
-		if s, ok := back[ended[i].MessageID]; ok {
-			items = append(items, announceItem{msg: agentmail.InboxMessage{ID: int(s.MessageID), From: s.From, Subject: s.Subject}, ended: s})
-		}
-	}
-	return items
-}
-
-// tooOldToAnnounce reports whether a message is older than a told record can
-// vouch for. A message with no time, or a time in the future, is never too old
-// (Fail Open).
-func tooOldToAnnounce(created, now time.Time) bool {
-	return !created.IsZero() && now.Sub(created) > state.ToldRecordRetention
-}
-
-// withoutTooOld drops fetched messages too old to announce, except those
-// returning from a snooze (keep).
-func withoutTooOld(msgs []agentmail.InboxMessage, keep map[int64]*state.SnoozedMessage, now time.Time) []agentmail.InboxMessage {
-	out := msgs[:0:0]
-	for _, m := range msgs {
-		if keep[int64(m.ID)] == nil && tooOldToAnnounce(m.CreatedTS.Time, now) {
-			continue
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-// claimAnnounce claims one item as rec: a returning snooze through
-// ClaimEndedSnooze, anything else through ClaimToldRecord. It reports whether
-// this caller won, with the ended-snooze claim to release if the reminder
-// fails.
-func claimAnnounce(store announceClaimer, item announceItem, rec state.ToldRecord) (bool, *state.EndedSnoozeClaim, error) {
-	if item.ended == nil {
-		won, err := store.ClaimToldRecord(rec)
-		return won, nil, err
-	}
-	claim, err := store.ClaimEndedSnooze(*item.ended, rec)
-	return claim != nil, claim, err
-}
-
 // idleNudgeDeps are the nudge's ways of reaching the outside world.
 type idleNudgeDeps struct {
 	ProjectKey string
 	Targets    func(ctx context.Context) ([]nudgeTarget, error)
-	Fetch      func(ctx context.Context, agent string) ([]agentmail.InboxMessage, error)
-	PaneState  func(ctx context.Context, target nudgeTarget) (paneNudgeState, error)
-	Store      func() (idleNudgeStore, error)
-	Record     func(agent string, msg agentmail.InboxMessage)
-	Send       func(target nudgeTarget, text string) error
-	Now        func() time.Time
+	// Fetch lists the agent's messages Agent Mail's turn-end check would
+	// announce now (fetch_inbox announceable_only): untold mail inside the age
+	// cutoff and snoozes that have ended. It claims nothing.
+	Fetch     func(ctx context.Context, agent string) ([]agentmail.InboxMessage, error)
+	PaneState func(ctx context.Context, target nudgeTarget) (paneNudgeState, error)
+	// TurnEnd asks Agent Mail's turn-end check for the agent's reminder, which
+	// claims what it announces as ntm_idle_nudge.
+	TurnEnd func(ctx context.Context, target nudgeTarget) (*agentmail.TurnEndCheckResult, error)
+	// Release undoes a claim whose reminder didn't reach the agent.
+	Release func(ctx context.Context, target nudgeTarget, claim *agentmail.TurnEndCheckResult) error
+	Record  func(agent string, msg agentmail.InboxMessage)
+	Send    func(target nudgeTarget, text string) error
 }
 
 // idleNudger runs the poll and remembers what it has already logged between
@@ -225,9 +127,12 @@ func (n *idleNudger) poll(ctx context.Context) {
 	}
 }
 
-// nudge types one reminder for target's untold mail. The order is the scope's:
-// find messages, check the pane, claim, then send, so the busy and live checks
-// are as fresh as possible and a lost claim types nothing.
+// nudge types one reminder for the mail Agent Mail would announce to target. The order is the scope's:
+// learn there is mail (claiming nothing), check the pane, claim through Agent
+// Mail's turn-end check, then send, so the busy and live checks are as fresh
+// as possible, nothing is claimed while a person types, and a claim another
+// hook won types nothing. A send that fails releases the claim, so the next
+// poll, or a Stop hook, tells the agent.
 func (n *idleNudger) nudge(ctx context.Context, target nudgeTarget) {
 	msgs, err := n.deps.Fetch(ctx, target.Agent)
 	if err != nil {
@@ -235,18 +140,8 @@ func (n *idleNudger) nudge(ctx context.Context, target nudgeTarget) {
 		return
 	}
 	msgs = unreadMessages(msgs)
-	store, err := n.deps.Store()
-	if err != nil {
-		// Without a claim, every poll would type the same reminder again. The
-		// Stop hook still tells the agent at its next turn end.
-		if len(msgs) > 0 {
-			n.warn("open state store", target, err)
-		}
+	if len(msgs) == 0 {
 		return
-	}
-	items := mailToAnnounce(store, n.deps.ProjectKey, target.Agent, msgs, n.deps.Now().UTC())
-	if len(items) == 0 {
-		return // no new mail, and nothing back from a snooze
 	}
 
 	pane, err := n.deps.PaneState(ctx, target)
@@ -270,7 +165,7 @@ func (n *idleNudger) nudge(ctx context.Context, target nudgeTarget) {
 	if humanTypingGuardHolds(pane) {
 		// Typing into the input line a person is using would garble both. Hold
 		// without claiming, so a later poll, or the Stop hook, tells them.
-		if batch := messageBatchKey(announcedMessages(items)); n.heldBatches[target.PaneID] != batch {
+		if batch := messageBatchKey(msgs); n.heldBatches[target.PaneID] != batch {
 			n.heldBatches[target.PaneID] = batch
 			slog.Info("idle nudge: held, person typing", "pane", target.PaneID, "agent", target.Agent,
 				"messages", batch, "recent_keys", pane.RecentHumanActivity, "typed_text", pane.TypedText.String())
@@ -278,30 +173,37 @@ func (n *idleNudger) nudge(ctx context.Context, target nudgeTarget) {
 		return
 	}
 
-	claims, err := n.claim(store, target, items)
+	claim, err := n.deps.TurnEnd(ctx, target)
 	if err != nil {
-		n.warn("claim", target, err)
-		n.release(store, target, claims)
+		n.warn("turn-end check", target, err)
 		return
 	}
-	if len(claims) == 0 {
+	if claim.Status != agentmail.TurnEndStatusReminder {
+		return // told already (another hook won), or reminders are off
+	}
+	if claim.Reminder == "" {
+		n.release(ctx, target, claim) // nothing to type, so don't keep the claim
 		return
 	}
 
-	told := make([]agentmail.InboxMessage, 0, len(claims))
-	ids := make([]int, 0, len(claims))
-	for _, c := range claims {
-		n.deps.Record(target.Agent, c.msg)
-		told = append(told, c.msg)
-		ids = append(ids, c.msg.ID)
+	for _, msg := range claim.Messages {
+		n.deps.Record(target.Agent, msg.InboxMessage())
 	}
-	if err := n.deps.Send(target, buildReminderText(told, target.Agent, n.deps.ProjectKey)); err != nil {
+	if err := n.deps.Send(target, claim.Reminder); err != nil {
 		n.warn("send reminder", target, err)
-		n.release(store, target, claims) // the next poll tries again
+		n.release(ctx, target, claim) // the next poll tries again
 		return
 	}
 	delete(n.heldBatches, target.PaneID)
-	slog.Info("idle nudge: reminder sent", "pane", target.PaneID, "agent", target.Agent, "messages", fmt.Sprint(ids))
+	slog.Info("idle nudge: reminder sent", "pane", target.PaneID, "agent", target.Agent, "messages", fmt.Sprint(claim.MessageIDs))
+}
+
+// release gives back a claim whose reminder didn't reach the agent, and logs
+// a failure: the claim then stays, and the agent is told at no later poll.
+func (n *idleNudger) release(ctx context.Context, target nudgeTarget, claim *agentmail.TurnEndCheckResult) {
+	if err := n.deps.Release(ctx, target, claim); err != nil {
+		n.warn("release claim", target, err)
+	}
 }
 
 // messageBatchKey names a set of messages by their sorted IDs, so the same
@@ -313,61 +215,6 @@ func messageBatchKey(msgs []agentmail.InboxMessage) string {
 	}
 	slices.Sort(ids)
 	return fmt.Sprint(ids)
-}
-
-// nudgeClaim is one message this poll won the right to tell.
-type nudgeClaim struct {
-	msg   agentmail.InboxMessage
-	rec   state.ToldRecord
-	ended *state.EndedSnoozeClaim // set for a message back from a snooze
-}
-
-// claim claims each item for the nudge and returns the ones it won. On an
-// error it returns the claims made so far, for release.
-func (n *idleNudger) claim(store idleNudgeStore, target nudgeTarget, items []announceItem) ([]nudgeClaim, error) {
-	now := n.deps.Now().UTC()
-	var won []nudgeClaim
-	for _, item := range items {
-		rec := state.ToldRecord{
-			ProjectKey: n.deps.ProjectKey,
-			AgentName:  target.Agent,
-			MessageID:  int64(item.msg.ID),
-			ToldBy:     state.ToldByIdleNudge,
-			ToldAt:     now,
-		}
-		ok, ended, err := claimAnnounce(store, item, rec)
-		if err != nil {
-			return won, fmt.Errorf("message %d: %w", item.msg.ID, err)
-		}
-		if ok {
-			won = append(won, nudgeClaim{msg: item.msg, rec: rec, ended: ended})
-		}
-	}
-	return won, nil
-}
-
-// release puts back claims whose reminder didn't reach the agent: a told
-// record is removed, and a returning snooze is snoozed again.
-func (n *idleNudger) release(store idleNudgeStore, target nudgeTarget, claims []nudgeClaim) {
-	for _, c := range claims {
-		var err error
-		if c.ended != nil {
-			err = store.ReleaseEndedSnoozeClaim(c.ended)
-		} else {
-			err = store.ReleaseToldRecord(c.rec)
-		}
-		if err != nil {
-			n.warn("release claim", target, err)
-		}
-	}
-}
-
-func announcedMessages(items []announceItem) []agentmail.InboxMessage {
-	msgs := make([]agentmail.InboxMessage, 0, len(items))
-	for _, item := range items {
-		msgs = append(msgs, item.msg)
-	}
-	return msgs
 }
 
 func (n *idleNudger) warn(step string, target nudgeTarget, err error) {
@@ -406,8 +253,17 @@ func unreadMessages(msgs []agentmail.InboxMessage) []agentmail.InboxMessage {
 	return unread
 }
 
+// nudgeTool is the coding tool in a pane, as Agent Mail's turn-end check
+// names it.
+func nudgeTool(agentType tmux.AgentType) string {
+	if agentType.Canonical() == tmux.AgentCodex {
+		return "codex"
+	}
+	return "claude"
+}
+
 // productionIdleNudgeDeps wires the nudge to the session's panes and agent
-// registry, Agent Mail, tmux and the state store.
+// registry, Agent Mail, tmux and ntm's attention feed.
 func productionIdleNudgeDeps(session string, manifest *resilience.SpawnManifest) idleNudgeDeps {
 	projectKey := manifest.ProjectDir
 	typingQuiet := manifest.HumanTypingQuiet()
@@ -432,9 +288,10 @@ func productionIdleNudgeDeps(session string, manifest *resilience.SpawnManifest)
 			ctx, cancel := context.WithTimeout(ctx, idleNudgeFetchTimeout)
 			defer cancel()
 			return newAgentMailClient(projectKey).FetchInbox(ctx, agentmail.FetchInboxOptions{
-				ProjectKey: projectKey,
-				AgentName:  agent,
-				Limit:      stopHookFetchLimit,
+				ProjectKey:       projectKey,
+				AgentName:        agent,
+				Limit:            idleNudgeFetchLimit,
+				AnnounceableOnly: true,
 			})
 		},
 		PaneState: func(ctx context.Context, target nudgeTarget) (paneNudgeState, error) {
@@ -458,8 +315,31 @@ func productionIdleNudgeDeps(session string, manifest *resilience.SpawnManifest)
 				TypedText:           agent.TypedTextState(styled, agent.AgentType(target.AgentType)),
 			}, nil
 		},
-		Store: func() (idleNudgeStore, error) {
-			return openProcessStateStore()
+		TurnEnd: func(ctx context.Context, target nudgeTarget) (*agentmail.TurnEndCheckResult, error) {
+			ctx, cancel := context.WithTimeout(ctx, idleNudgeFetchTimeout)
+			defer cancel()
+			return newAgentMailClient(projectKey).TurnEndCheck(ctx, agentmail.TurnEndCheckRequest{
+				ProjectKey:        projectKey,
+				Tool:              nudgeTool(target.AgentType),
+				FallbackAgentName: target.Agent,
+				ToldBy:            agentmail.ToldByNtmIdleNudge,
+			})
+		},
+		Release: func(ctx context.Context, target nudgeTarget, claim *agentmail.TurnEndCheckResult) error {
+			if claim.ToldAt == nil || len(claim.MessageIDs) == 0 {
+				return fmt.Errorf("the turn-end answer named no claim to release (ids %v)", claim.MessageIDs)
+			}
+			// Not bound to the poll's context: a poll ending must not keep a claim.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idleNudgeFetchTimeout)
+			defer cancel()
+			_, err := newAgentMailClient(projectKey).ReleaseNotices(ctx, agentmail.ReleaseNoticesRequest{
+				ProjectKey: projectKey,
+				AgentName:  cmp.Or(claim.AgentName, target.Agent),
+				ToldBy:     agentmail.ToldByNtmIdleNudge,
+				ToldAt:     *claim.ToldAt,
+				MessageIDs: claim.MessageIDs,
+			})
+			return err
 		},
 		Record: func(agent string, msg agentmail.InboxMessage) {
 			robot.GetAttentionFeed().RecordMailNotice(projectKey, agent, msg)
@@ -467,7 +347,6 @@ func productionIdleNudgeDeps(session string, manifest *resilience.SpawnManifest)
 		Send: func(target nudgeTarget, text string) error {
 			return tmux.SendKeysForAgentDoubleEnter(target.PaneID, text, target.AgentType)
 		},
-		Now: time.Now,
 	}
 }
 

@@ -6,8 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"math"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -232,8 +235,31 @@ func ReadMigration(filename string) (string, error) {
 	return string(data), nil
 }
 
+// dropToldRecordsVersion is migration 019, which drops told_records. It waits
+// until Agent Mail has the table's rows (see ToldImport).
+const dropToldRecordsVersion = 19
+
+// ToldImportRows is what ToldImport sends Agent Mail before told_records is
+// dropped: every told record and every mail snooze that hasn't ended.
+type ToldImportRows struct {
+	Told    []ToldRecord
+	Snoozes []MailSnooze
+}
+
+// ToldImport sends told_records' rows to Agent Mail before migration 019 drops
+// the table. It must return nil only when Agent Mail saved or already had every
+// record. internal/cli sets it; while it is nil or fails, ApplyMigrations stops
+// before 019, keeps the rows and tries again on the next open.
+var ToldImport func(ctx context.Context, rows ToldImportRows) error
+
 // ApplyMigrations applies all pending migrations to the database.
 func ApplyMigrations(db *sql.DB) error {
+	return applyMigrationsUpTo(db, math.MaxInt)
+}
+
+// applyMigrationsUpTo applies the pending migrations whose version is at most
+// lastVersion, in order.
+func applyMigrationsUpTo(db *sql.DB, lastVersion int) error {
 	// Create migrations table if not exists
 	_, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS _migrations (
@@ -281,6 +307,9 @@ func ApplyMigrations(db *sql.DB) error {
 			return fmt.Errorf("parse migration version from %s: invalid format", filename)
 		}
 
+		if version > lastVersion {
+			break
+		}
 		if applied[version] {
 			continue // Already applied
 		}
@@ -291,7 +320,23 @@ func ApplyMigrations(db *sql.DB) error {
 			return err
 		}
 
-		if err := applyMigration(db, version, filename, content); err != nil {
+		var guard migrationGuard
+		if version == dropToldRecordsVersion {
+			imported, err := importToldRecordsBeforeDrop(db)
+			if err != nil {
+				slog.Warn("told records not imported yet", "reason", err.Error())
+				return nil
+			}
+			guard = func(ctx context.Context, conn *sql.Conn) error {
+				return toldRecordsAllImported(ctx, conn, imported)
+			}
+		}
+
+		if err := applyMigrationGuarded(db, version, filename, content, guard); err != nil {
+			if errors.Is(err, errMigrationDeferred) {
+				slog.Warn("told records not imported yet", "reason", err.Error())
+				return nil
+			}
 			return err
 		}
 	}
@@ -299,11 +344,89 @@ func ApplyMigrations(db *sql.DB) error {
 	return nil
 }
 
+// errMigrationDeferred marks a migration that waits for a later open.
+var errMigrationDeferred = errors.New("migration deferred")
+
+// migrationGuard runs inside a migration's write lock, before the migration.
+// An error wrapping errMigrationDeferred leaves the migration for a later open.
+type migrationGuard func(ctx context.Context, conn *sql.Conn) error
+
+// importToldRecordsBeforeDrop sends told_records' rows (and the mail snoozes
+// that haven't ended) through ToldImport and returns the rows it sent. With no
+// table or no rows there is nothing to send and it returns nil. It reads the
+// database directly: Store.Migrate holds the store lock while this runs.
+func importToldRecordsBeforeDrop(db *sql.DB) ([]ToldRecord, error) {
+	told, err := toldRecordsToImport(db)
+	if err != nil {
+		return nil, err
+	}
+	if len(told) == 0 {
+		return nil, nil
+	}
+	snoozes, err := activeMailSnoozes(db, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if ToldImport == nil {
+		return nil, fmt.Errorf("no import hook set for %d told records", len(told))
+	}
+	if err := ToldImport(context.Background(), ToldImportRows{Told: told, Snoozes: snoozes}); err != nil {
+		return nil, fmt.Errorf("import %d told records: %w", len(told), err)
+	}
+	return told, nil
+}
+
+// toldRecordsAllImported checks, under the migration's write lock, that every
+// told_records row was among the imported ones. Another ntm process can add a
+// row after the import read the table; dropping it then would lose that row.
+func toldRecordsAllImported(ctx context.Context, conn *sql.Conn, imported []ToldRecord) error {
+	type key struct {
+		project, agent string
+		message        int64
+	}
+	sent := make(map[key]bool, len(imported))
+	for _, rec := range imported {
+		sent[key{rec.ProjectKey, strings.ToLower(rec.AgentName), rec.MessageID}] = true
+	}
+	var tables int
+	if err := conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'told_records'`,
+	).Scan(&tables); err != nil {
+		return fmt.Errorf("check told records: %w", err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT project_key, agent_name, message_id FROM told_records`)
+	if err != nil {
+		return fmt.Errorf("check told records: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var k key
+		if err := rows.Scan(&k.project, &k.agent, &k.message); err != nil {
+			return fmt.Errorf("check told records: %w", err)
+		}
+		k.agent = strings.ToLower(k.agent)
+		if !sent[k] {
+			return fmt.Errorf("%w: told record %s %s #%d was added after the import read the table",
+				errMigrationDeferred, k.project, k.agent, k.message)
+		}
+	}
+	return rows.Err()
+}
+
 // applyMigration runs one migration unless another process got there first.
 // Any ntm process can be the first to use a new state.db, so several can reach
 // the same pending migration at once. BEGIN IMMEDIATE takes the write lock before
 // the applied check, which makes the check and the migration one atomic step.
 func applyMigration(db *sql.DB, version int, filename, content string) error {
+	return applyMigrationGuarded(db, version, filename, content, nil)
+}
+
+// applyMigrationGuarded is applyMigration that first runs guard, when set,
+// inside the write lock; a guard error rolls the migration back.
+func applyMigrationGuarded(db *sql.DB, version int, filename, content string, guard migrationGuard) error {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -329,6 +452,12 @@ func applyMigration(db *sql.DB, version int, filename, content string) error {
 	}
 	if applied > 0 {
 		return nil
+	}
+
+	if guard != nil {
+		if err := guard(ctx, conn); err != nil {
+			return err
+		}
 	}
 
 	if _, err := conn.ExecContext(ctx, content); err != nil {

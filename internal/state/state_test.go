@@ -1,8 +1,12 @@
 package state
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2243,36 +2247,38 @@ func appendRangeEvent(t *testing.T, store *Store, ts time.Time, summary string, 
 }
 
 // applyMigrationsThrough applies migration files up to and including a version,
-// with the same function production uses.
+// through Store.MigrateThrough.
 func applyMigrationsThrough(t *testing.T, store *Store, lastVersion int) {
 	t.Helper()
-	if _, err := store.DB().Exec(`
-		CREATE TABLE IF NOT EXISTS _migrations (
-			version INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-		)`); err != nil {
-		t.Fatalf("create migrations table: %v", err)
+	if err := store.MigrateThrough(lastVersion); err != nil {
+		t.Fatalf("MigrateThrough(%d) error: %v", lastVersion, err)
 	}
-	files, err := GetMigrationFiles()
+}
+
+// Loop 8: MigrateThrough stops at the version it is given, and a later
+// Migrate applies the rest.
+func TestStore_MigrateThrough(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
-		t.Fatalf("GetMigrationFiles() error: %v", err)
+		t.Fatalf("Open() error: %v", err)
 	}
-	for _, filename := range files {
-		var version int
-		if _, err := fmt.Sscanf(filename, "%03d_", &version); err != nil {
-			t.Fatalf("parse version from %s: %v", filename, err)
-		}
-		if version > lastVersion {
-			return
-		}
-		content, err := ReadMigration(filename)
-		if err != nil {
-			t.Fatalf("ReadMigration(%s) error: %v", filename, err)
-		}
-		if err := applyMigration(store.DB(), version, filename, content); err != nil {
-			t.Fatalf("applyMigration(%s) error: %v", filename, err)
-		}
+	defer store.Close()
+	if err := store.MigrateThrough(18); err != nil {
+		t.Fatalf("MigrateThrough(18) error: %v", err)
+	}
+	if !migrationRecorded(t, store, 18) || migrationRecorded(t, store, 19) {
+		t.Fatalf("after MigrateThrough(18): 18 recorded %v, 19 recorded %v; want 18 only",
+			migrationRecorded(t, store, 18), migrationRecorded(t, store, 19))
+	}
+	if _, exists := countToldRows(t, store); !exists {
+		t.Fatal("told_records missing after MigrateThrough(18)")
+	}
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("Migrate() error: %v", err)
+	}
+	if _, exists := countToldRows(t, store); exists || !migrationRecorded(t, store, 19) {
+		t.Fatalf("after Migrate: told_records exists %v, 19 recorded %v; want dropped and recorded",
+			exists, migrationRecorded(t, store, 19))
 	}
 }
 
@@ -2621,223 +2627,15 @@ func TestMigration017_RemovesSprintOneDuplicates(t *testing.T) {
 	}
 }
 
+// legacyToldByStopHook and legacyToldByIdleNudge are the told_by values ntm
+// stored in told_records before Agent Mail kept told records.
+const (
+	legacyToldByStopHook  = "stop_hook"
+	legacyToldByIdleNudge = "idle_nudge"
+)
+
 func toldRecord(project, agent string, messageID int64, toldAt time.Time) ToldRecord {
-	return ToldRecord{ProjectKey: project, AgentName: agent, MessageID: messageID, ToldBy: ToldByStopHook, ToldAt: toldAt}
-}
-
-func TestClaimToldRecord_OneWinnerProperty(t *testing.T) {
-	dir := t.TempDir()
-	var run int
-	rapid.Check(t, func(rt *rapid.T) {
-		run++
-		store, err := Open(filepath.Join(dir, fmt.Sprintf("state-%d.db", run)))
-		if err != nil {
-			rt.Fatal(err)
-		}
-		defer store.Close()
-		if err := store.Migrate(); err != nil {
-			rt.Fatal(err)
-		}
-
-		seen := map[string]bool{}
-		now := time.Now().UTC()
-		steps := rapid.IntRange(1, 50).Draw(rt, "steps")
-		for i := 0; i < steps; i++ {
-			project := rapid.SampledFrom([]string{"/one", "/two", "/three"}).Draw(rt, "project")
-			base := rapid.SampledFrom([]string{"RedStone", "BlueLake", "GreenCastle"}).Draw(rt, "agent")
-			agent := randomCase(rt, base)
-			id := int64(rapid.IntRange(1, 5).Draw(rt, "id"))
-			key := fmt.Sprintf("%s|%s|%d", project, strings.ToLower(agent), id)
-
-			won, err := store.ClaimToldRecord(toldRecord(project, agent, id, now))
-			if err != nil {
-				rt.Fatal(err)
-			}
-			if won == seen[key] {
-				rt.Fatalf("claim %s won = %v, seen before: %v", key, won, seen[key])
-			}
-			seen[key] = true
-		}
-	})
-}
-
-// randomCase changes the letter case of each letter in name at random.
-func randomCase(rt *rapid.T, name string) string {
-	var b strings.Builder
-	for i, r := range name {
-		if rapid.Bool().Draw(rt, fmt.Sprintf("upper-%d", i)) {
-			b.WriteString(strings.ToUpper(string(r)))
-		} else {
-			b.WriteString(strings.ToLower(string(r)))
-		}
-	}
-	return b.String()
-}
-
-// Reminders don't repeat after expiry: mailToAnnounce skips messages older than
-// ToldRecordRetention (Loop 10).
-func TestClaimToldRecord_ExpiredClaimWinsAgain(t *testing.T) {
-	store := testRuntimeAttentionStore(t)
-	now := time.Now().UTC()
-	if won, err := store.ClaimToldRecord(toldRecord("/one", "BlueLake", 42, now.Add(-8*24*time.Hour))); err != nil || !won {
-		t.Fatalf("old claim: won %v, err %v", won, err)
-	}
-	if won, err := store.ClaimToldRecord(toldRecord("/one", "bluelake", 42, now)); err != nil || !won {
-		t.Fatalf("claim after expiry: won %v, err %v, want a win", won, err)
-	}
-	if won, err := store.ClaimToldRecord(toldRecord("/one", "BlueLake", 42, now)); err != nil || won {
-		t.Fatalf("repeat of a fresh claim: won %v, err %v, want no win", won, err)
-	}
-}
-
-func TestClaimToldRecord_DistinctKeysAndBadInput(t *testing.T) {
-	store := testRuntimeAttentionStore(t)
-	now := time.Now().UTC()
-	for _, rec := range []ToldRecord{
-		toldRecord("/one", "BlueLake", 42, now),
-		toldRecord("/one", "RedStone", 42, now), // same message, other agent
-		toldRecord("/two", "BlueLake", 42, now), // same agent and message, other project
-	} {
-		if won, err := store.ClaimToldRecord(rec); err != nil || !won {
-			t.Fatalf("claim %+v: won %v, err %v", rec, won, err)
-		}
-	}
-	for _, rec := range []ToldRecord{
-		toldRecord("/one", "BlueLake", 0, now),
-		toldRecord("", "BlueLake", 1, now),
-		toldRecord("/one", " ", 1, now),
-	} {
-		if won, err := store.ClaimToldRecord(rec); err == nil || won {
-			t.Fatalf("claim %+v: won %v, err %v, want an error", rec, won, err)
-		}
-	}
-}
-
-// Loop 5, Behavior 10: a release removes only the same writer's claim from the
-// same moment, so a failed nudge can be retried without undoing the hook's
-// claim or an earlier one.
-func TestReleaseToldRecord_OnlyOwnClaim(t *testing.T) {
-	store := testRuntimeAttentionStore(t)
-	t0 := time.Now().UTC().Truncate(time.Second)
-	hook := toldRecord("/p", "BlueLake", 1, t0)
-	hook.ToldBy = ToldByStopHook
-	nudge := toldRecord("/p", "BlueLake", 2, t0)
-	nudge.ToldBy = ToldByIdleNudge
-	for _, rec := range []ToldRecord{hook, nudge} {
-		if won, err := store.ClaimToldRecord(rec); err != nil || !won {
-			t.Fatalf("claim %+v: won %v, err %v", rec, won, err)
-		}
-	}
-
-	notMine := hook
-	notMine.ToldBy = ToldByIdleNudge
-	if err := store.ReleaseToldRecord(notMine); err != nil {
-		t.Fatal(err)
-	}
-	if won, _ := store.ClaimToldRecord(hook); won {
-		t.Fatal("released the hook's claim")
-	}
-
-	earlier := nudge
-	earlier.ToldAt = t0.Add(-time.Minute)
-	if err := store.ReleaseToldRecord(earlier); err != nil {
-		t.Fatal(err)
-	}
-	if won, _ := store.ClaimToldRecord(nudge); won {
-		t.Fatal("a release from another moment removed the claim")
-	}
-
-	if err := store.ReleaseToldRecord(nudge); err != nil {
-		t.Fatal(err)
-	}
-	if won, err := store.ClaimToldRecord(nudge); err != nil || !won {
-		t.Fatalf("own claim not released: won %v, err %v", won, err)
-	}
-	missing := toldRecord("/p", "BlueLake", 99, t0)
-	if err := store.ReleaseToldRecord(missing); err != nil {
-		t.Fatalf("releasing a record that doesn't exist: %v", err)
-	}
-}
-
-// Behavior 10 property: after any sequence of claims and releases by the two
-// writers, a message is held exactly when its last winning claim wasn't
-// released by the same writer at the same moment.
-func TestReleaseToldRecord_Property(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		store := testRuntimeAttentionStore(t)
-		t0 := time.Now().UTC().Truncate(time.Second)
-		type held struct {
-			by string
-			at time.Time
-		}
-		model := map[int64]*held{}
-		steps := rapid.IntRange(1, 20).Draw(rt, "steps")
-		for i := 0; i < steps; i++ {
-			rec := toldRecord("/p", "BlueLake", int64(rapid.IntRange(1, 3).Draw(rt, "message")), t0.Add(time.Duration(rapid.IntRange(0, 2).Draw(rt, "minute"))*time.Minute))
-			rec.ToldBy = rapid.SampledFrom([]string{ToldByStopHook, ToldByIdleNudge}).Draw(rt, "by")
-			if rapid.Bool().Draw(rt, "release") {
-				if err := store.ReleaseToldRecord(rec); err != nil {
-					rt.Fatal(err)
-				}
-				if h := model[rec.MessageID]; h != nil && h.by == rec.ToldBy && h.at.Equal(rec.ToldAt) {
-					model[rec.MessageID] = nil
-				}
-				continue
-			}
-			won, err := store.ClaimToldRecord(rec)
-			if err != nil {
-				rt.Fatal(err)
-			}
-			if wantWin := model[rec.MessageID] == nil; won != wantWin {
-				rt.Fatalf("claim %+v won %v, model says %v", rec, won, wantWin)
-			}
-			if won {
-				model[rec.MessageID] = &held{by: rec.ToldBy, at: rec.ToldAt}
-			}
-		}
-	})
-}
-
-func TestGetToldRecord(t *testing.T) {
-	store := testRuntimeAttentionStore(t)
-	now := time.Now().UTC().Truncate(time.Second)
-	rec := toldRecord("/one", "BlueLake", 42, now)
-	rec.ToldBy = ToldByIdleNudge
-	if won, err := store.ClaimToldRecord(rec); err != nil || !won {
-		t.Fatalf("claim: won %v, err %v", won, err)
-	}
-
-	got, err := store.GetToldRecord("/one", "bluelake", 42) // names compare without case
-	if err != nil || got == nil {
-		t.Fatalf("get: %+v, %v", got, err)
-	}
-	if got.ToldBy != ToldByIdleNudge || !got.ToldAt.Equal(now) || got.AgentName != "BlueLake" {
-		t.Fatalf("got %+v, want told_by %q at %s", got, ToldByIdleNudge, now)
-	}
-	if missing, err := store.GetToldRecord("/one", "BlueLake", 43); err != nil || missing != nil {
-		t.Fatalf("untold message: %+v, %v", missing, err)
-	}
-}
-
-func TestRunGC_RemovesOldToldRecords(t *testing.T) {
-	store := testRuntimeAttentionStore(t)
-	now := time.Now().UTC()
-	for i, toldAt := range []time.Time{now.Add(-8 * 24 * time.Hour), now.Add(-10 * 24 * time.Hour), now.Add(-time.Hour)} {
-		if _, err := store.ClaimToldRecord(toldRecord("/one", "BlueLake", int64(i+1), toldAt)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	result, err := store.RunGC(DefaultRuntimeGCConfig())
-	if err != nil {
-		t.Fatalf("RunGC() error: %v", err)
-	}
-	if result.ExpiredToldRecords != 2 {
-		t.Fatalf("ExpiredToldRecords = %d, want 2", result.ExpiredToldRecords)
-	}
-	var left int
-	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM told_records`).Scan(&left); err != nil || left != 1 {
-		t.Fatalf("rows left = %d, err %v, want 1", left, err)
-	}
+	return ToldRecord{ProjectKey: project, AgentName: agent, MessageID: messageID, ToldBy: legacyToldByStopHook, ToldAt: toldAt}
 }
 
 func TestMigration018_CreatesToldRecords(t *testing.T) {
@@ -2850,11 +2648,360 @@ func TestMigration018_CreatesToldRecords(t *testing.T) {
 	if _, err := store.DB().Exec(`SELECT 1 FROM told_records`); err == nil {
 		t.Fatal("told_records exists before migration 018")
 	}
+	applyMigrationsThrough(t, store, 18)
+	insertToldRows(t, store, []ToldRecord{toldRecord("/one", "BlueLake", 42, time.Now().UTC())})
+	if n, exists := countToldRows(t, store); !exists || n != 1 {
+		t.Fatalf("after 018: told_records exists %v with %d rows, want 1 row", exists, n)
+	}
+}
+
+// fatalHelper is what the migration gate helpers need from *testing.T or *rapid.T.
+type fatalHelper interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
+// storeThrough018 opens a file store with migrations applied up to 018 only.
+func storeThrough018(t *testing.T, path string) *Store {
+	t.Helper()
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	applyMigrationsThrough(t, store, 18)
+	return store
+}
+
+// insertToldRows writes rows straight into told_records, as 018 left it.
+func insertToldRows(t fatalHelper, store *Store, recs []ToldRecord) {
+	t.Helper()
+	for _, rec := range recs {
+		if _, err := store.DB().Exec(`
+			INSERT OR REPLACE INTO told_records (project_key, agent_name, message_id, told_by, told_at)
+			VALUES (?, ?, ?, ?, ?)`,
+			rec.ProjectKey, rec.AgentName, rec.MessageID, rec.ToldBy, rec.ToldAt.UTC().Format(time.RFC3339),
+		); err != nil {
+			t.Fatalf("insert told record: %v", err)
+		}
+	}
+}
+
+// countToldRows reports whether told_records exists and how many rows it has.
+func countToldRows(t fatalHelper, store *Store) (int, bool) {
+	t.Helper()
+	var tables int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'told_records'`).Scan(&tables); err != nil {
+		t.Fatalf("look for told_records: %v", err)
+	}
+	if tables == 0 {
+		return 0, false
+	}
+	var n int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM told_records`).Scan(&n); err != nil {
+		t.Fatalf("count told_records: %v", err)
+	}
+	return n, true
+}
+
+// migrationRecorded reports whether _migrations has the version.
+func migrationRecorded(t fatalHelper, store *Store, version int) bool {
+	t.Helper()
+	var n int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM _migrations WHERE version = ?`, version).Scan(&n); err != nil {
+		t.Fatalf("read _migrations: %v", err)
+	}
+	return n > 0
+}
+
+// setToldImport sets the package hook for one test and puts the old one back.
+func setToldImport(t *testing.T, hook func(context.Context, ToldImportRows) error) {
+	t.Helper()
+	old := ToldImport
+	ToldImport = hook
+	t.Cleanup(func() { ToldImport = old })
+}
+
+// captureWarnings sends slog's default logger to a buffer for one test.
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// Loop 8, Behavior 16: with rows and a hook that succeeds, 019 drops the table.
+func TestMigration019_ImportSucceeds_DropsToldRecords(t *testing.T) {
+	store := storeThrough018(t, filepath.Join(t.TempDir(), "state.db"))
+	now := time.Now().UTC().Truncate(time.Second)
+	rows := []ToldRecord{toldRecord("/one", "BlueLake", 3, now), toldRecord("/two", "RedStone", 9, now)}
+	insertToldRows(t, store, rows)
+	var got ToldImportRows
+	calls := 0
+	setToldImport(t, func(_ context.Context, r ToldImportRows) error {
+		calls++
+		got = r
+		return nil
+	})
+
 	if err := store.Migrate(); err != nil {
 		t.Fatalf("Migrate() error: %v", err)
 	}
-	if won, err := store.ClaimToldRecord(toldRecord("/one", "BlueLake", 42, time.Now().UTC())); err != nil || !won {
-		t.Fatalf("claim after 018: won %v, err %v", won, err)
+	if calls != 1 || len(got.Told) != len(rows) {
+		t.Fatalf("hook calls %d with %d told rows, want 1 call with %d", calls, len(got.Told), len(rows))
+	}
+	if _, exists := countToldRows(t, store); exists {
+		t.Fatal("told_records still exists after an import that succeeded")
+	}
+	if !migrationRecorded(t, store, 19) {
+		t.Fatal("_migrations has no 19")
+	}
+}
+
+// Loop 8, Behavior 16: a hook that fails, or no hook, keeps every row and
+// leaves 19 unrecorded, with a warning naming the reason.
+func TestMigration019_NoImport_KeepsToldRecords(t *testing.T) {
+	cases := []struct {
+		name   string
+		hook   func(context.Context, ToldImportRows) error
+		reason string
+	}{
+		{"hook fails", func(context.Context, ToldImportRows) error { return errors.New("agent mail is down") }, "agent mail is down"},
+		{"no hook", nil, "no import hook"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeThrough018(t, filepath.Join(t.TempDir(), "state.db"))
+			insertToldRows(t, store, []ToldRecord{toldRecord("/one", "BlueLake", 3, time.Now().UTC())})
+			setToldImport(t, tc.hook)
+			logs := captureWarnings(t)
+
+			if err := store.Migrate(); err != nil {
+				t.Fatalf("Migrate() error: %v (ntm must keep working)", err)
+			}
+			if n, exists := countToldRows(t, store); !exists || n != 1 {
+				t.Fatalf("told_records exists %v with %d rows, want the 1 row kept", exists, n)
+			}
+			if migrationRecorded(t, store, 19) {
+				t.Fatal("_migrations has 19 although nothing was imported")
+			}
+			if !migrationRecorded(t, store, 18) {
+				t.Fatal("_migrations lost 18")
+			}
+			if !strings.Contains(logs.String(), "told records not imported yet") || !strings.Contains(logs.String(), tc.reason) {
+				t.Fatalf("warning = %q, want %q with reason %q", logs.String(), "told records not imported yet", tc.reason)
+			}
+		})
+	}
+}
+
+// Loop 8, Behavior 16: an empty or missing table needs no import.
+func TestMigration019_EmptyToldRecords_DroppedWithoutHook(t *testing.T) {
+	store := storeThrough018(t, filepath.Join(t.TempDir(), "state.db"))
+	setToldImport(t, func(context.Context, ToldImportRows) error {
+		t.Fatal("hook called for an empty told_records")
+		return nil
+	})
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("Migrate() error: %v", err)
+	}
+	if _, exists := countToldRows(t, store); exists {
+		t.Fatal("empty told_records not dropped")
+	}
+	if !migrationRecorded(t, store, 19) {
+		t.Fatal("_migrations has no 19")
+	}
+}
+
+// Loop 8, Behavior 16: the next open retries, and a hook that succeeds then
+// finishes the job.
+func TestMigration019_LaterMigrateFinishesImport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	store := storeThrough018(t, path)
+	insertToldRows(t, store, []ToldRecord{toldRecord("/one", "BlueLake", 3, time.Now().UTC())})
+	setToldImport(t, func(context.Context, ToldImportRows) error { return errors.New("connection refused") })
+	captureWarnings(t)
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("first Migrate() error: %v", err)
+	}
+	if migrationRecorded(t, store, 19) {
+		t.Fatal("19 recorded after a failed import")
+	}
+	_ = store.Close()
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	var imported int
+	ToldImport = func(_ context.Context, r ToldImportRows) error {
+		imported = len(r.Told)
+		return nil
+	}
+	if err := reopened.Migrate(); err != nil {
+		t.Fatalf("second Migrate() error: %v", err)
+	}
+	if imported != 1 {
+		t.Fatalf("second import sent %d rows, want 1", imported)
+	}
+	if _, exists := countToldRows(t, reopened); exists {
+		t.Fatal("told_records still exists after the retry succeeded")
+	}
+	if !migrationRecorded(t, reopened, 19) {
+		t.Fatal("_migrations has no 19 after the retry")
+	}
+}
+
+// Loop 8, Behavior 16: a row written after the import read the table (another
+// ntm process) was never sent, so 019 waits rather than drop it.
+func TestMigration019_RowAddedDuringImport_KeepsToldRecords(t *testing.T) {
+	store := storeThrough018(t, filepath.Join(t.TempDir(), "state.db"))
+	now := time.Now().UTC()
+	insertToldRows(t, store, []ToldRecord{toldRecord("/one", "BlueLake", 3, now)})
+	setToldImport(t, func(context.Context, ToldImportRows) error {
+		insertToldRows(t, store, []ToldRecord{toldRecord("/one", "BlueLake", 4, now)})
+		return nil
+	})
+	logs := captureWarnings(t)
+	if err := store.Migrate(); err != nil {
+		t.Fatalf("Migrate() error: %v", err)
+	}
+	if n, exists := countToldRows(t, store); !exists || n != 2 {
+		t.Fatalf("told_records exists %v with %d rows, want both rows kept", exists, n)
+	}
+	if migrationRecorded(t, store, 19) {
+		t.Fatal("19 recorded although a row was never imported")
+	}
+	if !strings.Contains(logs.String(), "told records not imported yet") {
+		t.Fatalf("warning = %q, want told records not imported yet", logs.String())
+	}
+}
+
+// Loop 8, Behavior 16 property: for any rows and any hook result, told rows are
+// never lost unless the hook reported success.
+func TestMigration019_NeverLosesRowsProperty(t *testing.T) {
+	dir := t.TempDir()
+	setToldImport(t, nil)
+	captureWarnings(t)
+	var run int
+	rapid.Check(t, func(rt *rapid.T) {
+		run++
+		store, err := Open(filepath.Join(dir, fmt.Sprintf("gate-%d.db", run)))
+		if err != nil {
+			rt.Fatalf("Open() error: %v", err)
+		}
+		defer store.Close()
+		applyMigrationsThrough(t, store, 18)
+
+		n := rapid.IntRange(0, 12).Draw(rt, "rows")
+		now := time.Now().UTC().Truncate(time.Second)
+		rows := make([]ToldRecord, 0, n)
+		for i := range n {
+			rows = append(rows, toldRecord(
+				rapid.SampledFrom([]string{"/one", "/two"}).Draw(rt, fmt.Sprintf("project%d", i)),
+				rapid.SampledFrom([]string{"BlueLake", "RedStone", "bluelake"}).Draw(rt, fmt.Sprintf("agent%d", i)),
+				rapid.Int64Range(1, 50).Draw(rt, fmt.Sprintf("message%d", i)),
+				now))
+		}
+		insertToldRows(rt, store, rows)
+		before, _ := countToldRows(rt, store)
+
+		outcome := rapid.SampledFrom([]string{"succeed", "fail", "nil"}).Draw(rt, "hook")
+		switch outcome {
+		case "succeed":
+			ToldImport = func(context.Context, ToldImportRows) error { return nil }
+		case "fail":
+			ToldImport = func(context.Context, ToldImportRows) error { return errors.New("failed record") }
+		default:
+			ToldImport = nil
+		}
+
+		if err := store.Migrate(); err != nil {
+			rt.Fatalf("Migrate() error: %v", err)
+		}
+		after, exists := countToldRows(rt, store)
+		if before > 0 && outcome != "succeed" {
+			if !exists || after != before {
+				rt.Fatalf("hook %s: told_records exists %v with %d rows, want all %d kept", outcome, exists, after, before)
+			}
+			if migrationRecorded(rt, store, 19) {
+				rt.Fatalf("hook %s: 19 recorded with %d rows not imported", outcome, before)
+			}
+			return
+		}
+		if exists || !migrationRecorded(rt, store, 19) {
+			rt.Fatalf("hook %s with %d rows: table exists %v, 19 recorded %v; want dropped and recorded",
+				outcome, before, exists, migrationRecorded(rt, store, 19))
+		}
+	})
+}
+
+// Loop 8, Behavior 7: the import reads every told record, in key order, and
+// nothing once the table is gone.
+func TestToldRecordsToImport(t *testing.T) {
+	store := storeThrough018(t, filepath.Join(t.TempDir(), "state.db"))
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-10 * 24 * time.Hour) // any age is sent
+	idle := toldRecord("/one", "BlueLake", 7, now)
+	idle.ToldBy = legacyToldByIdleNudge
+	insertToldRows(t, store, []ToldRecord{toldRecord("/two", "RedStone", 1, now), idle, toldRecord("/one", "BlueLake", 3, old)})
+	got, err := store.ToldRecordsToImport()
+	if err != nil {
+		t.Fatalf("ToldRecordsToImport() error: %v", err)
+	}
+	want := []ToldRecord{toldRecord("/one", "BlueLake", 3, old), idle, toldRecord("/two", "RedStone", 1, now)}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].ProjectKey != want[i].ProjectKey || got[i].AgentName != want[i].AgentName || got[i].MessageID != want[i].MessageID ||
+			got[i].ToldBy != want[i].ToldBy || !got[i].ToldAt.Equal(want[i].ToldAt) {
+			t.Fatalf("record %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	if _, err := store.DB().Exec(`DROP TABLE told_records`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.ToldRecordsToImport(); err != nil || len(got) != 0 {
+		t.Fatalf("without the table: %+v, %v; want none and no error", got, err)
+	}
+}
+
+// Loop 8, Behavior 7: the import reads every agent's active mail snoozes in
+// every project, and leaves out ended, cleared and non-mail ones.
+func TestActiveMailSnoozes(t *testing.T) {
+	store := testRuntimeAttentionStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	later, earlier := now.Add(time.Hour), now.Add(-time.Minute)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 41, "RedStone", "active"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 42, "RedStone", "ended"), AttentionStateSnoozed, &earlier)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "RedStone", 43, "BlueLake", "other agent"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/other", "GreenCastle", 44, "RedStone", "other project"), AttentionStateSnoozed, &later)
+	setSnooze(t, store, mailEvent(t, store, now, "/p", "BlueLake", 45, "RedStone", "cleared"), AttentionStateNew, nil)
+	cursor, err := store.AppendAttentionEvent(&StoredAttentionEvent{
+		Ts: now, Category: "system", EventType: "system.health_change", Source: "test",
+		Actionability: "background", Severity: "info", Summary: "not mail",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSnooze(t, store, cursor, AttentionStateSnoozed, &later)
+
+	got, err := store.ActiveMailSnoozes(now)
+	if err != nil {
+		t.Fatalf("ActiveMailSnoozes() error: %v", err)
+	}
+	want := []MailSnooze{
+		{ProjectKey: "/other", AgentName: "GreenCastle", MessageID: 44, Until: later},
+		{ProjectKey: "/p", AgentName: "BlueLake", MessageID: 41, Until: later},
+		{ProjectKey: "/p", AgentName: "RedStone", MessageID: 43, Until: later},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 

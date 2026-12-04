@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +19,7 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/state"
+	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
 )
 
 // Loop 9, Behavior 10: README's "Mail reminders" section covers the turn-end
@@ -85,23 +85,39 @@ func TestREADMEMailReminders(t *testing.T) {
 	}
 }
 
-// snoozes reads an agent's active and ended snoozes from the helpers'
-// state.db, through the read the hook and the nudge use.
-func (e *closureEnv) snoozes(t *testing.T, project, agent string) (active, ended []state.SnoozedMessage) {
+// attentionItemStates counts the rows in the helpers' state.db
+// attention_item_states table, where ntm once kept mail snoozes. A state.db
+// that doesn't exist yet has none.
+func (e *closureEnv) attentionItemStates(t *testing.T) int {
 	t.Helper()
-	store, err := state.Open(e.stateDB())
+	if _, err := os.Stat(e.stateDB()); os.IsNotExist(err) {
+		return 0
+	}
+	db, err := sql.Open(sqliteutil.DriverName, sqliteutil.FileDSN(e.stateDB()))
 	if err != nil {
 		t.Fatalf("open state.db: %v", err)
 	}
-	defer store.Close()
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate state.db: %v", err)
+	defer db.Close()
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attention_item_states'`).Scan(&tables); err != nil {
+		t.Fatalf("look for attention_item_states: %v", err)
 	}
-	active, ended, err = store.SnoozedMessages(project, agent, time.Now())
-	if err != nil {
-		t.Fatalf("read snoozes: %v", err)
+	if tables == 0 {
+		return 0
 	}
-	return active, ended
+	var rows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM attention_item_states`).Scan(&rows); err != nil {
+		t.Fatalf("count attention_item_states: %v", err)
+	}
+	return rows
+}
+
+// snoozedUntil is the end of agent's snooze on message id in the fake, zero
+// when there is none.
+func (f *fakeAgentMail) snoozedUntil(agent string, id int) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.notices[agent][id].SnoozedUntil
 }
 
 // snoozeAs runs ntm mail snooze in a helper process as agent, which is how an
@@ -111,8 +127,12 @@ func (e *closureEnv) snoozeAs(agent string, args ...string) closureRun {
 	return e.runHelper("execute", "", append([]string{"mail", "snooze"}, args...)...)
 }
 
-// Loop 6, Behavior 5: ntm mail snooze saves an agent's own snooze, or errors
-// and changes nothing.
+// Loop 8, Behaviors 20, 21 and 22: ntm mail snooze saves the agent's snooze in
+// Agent Mail through snooze_message, with --until as RFC3339 UTC, and prints
+// the time Agent Mail saved; ntm sets no limit of its own (8 days is
+// accepted) and writes no attention item. Agent Mail's refusals (a past time,
+// a message not addressed to the agent) are printed with Agent Mail's text,
+// exit 1 and change nothing; ntm's own input checks still run first.
 func TestClosure_MailSnoozeCommand(t *testing.T) {
 	mail := newFakeAgentMail(t)
 	mail.addMessage("BlueLake", agentmail.InboxMessage{ID: 81, From: "RedStone", Subject: "snooze me"})
@@ -122,33 +142,23 @@ func TestClosure_MailSnoozeCommand(t *testing.T) {
 	env.clearIdentityEnv()
 	project := env.workDir
 
-	before := time.Now()
+	before := time.Now().UTC()
 	run := env.snoozeAs("BlueLake", "81", "--until", "30m")
-	if run.err != nil || !strings.Contains(run.stdout, "Snoozed message 81 until ") || !strings.Contains(run.stdout, "(in 30m)") {
+	if run.err != nil {
 		t.Fatalf("snooze: code %d, stdout %q, stderr %q", run.code, run.stdout, run.stderr)
 	}
-	active, ended := env.snoozes(t, project, "BlueLake")
-	if len(active) != 1 || active[0].MessageID != 81 || len(ended) != 0 ||
-		active[0].Until.Before(before.Add(29*time.Minute)) || active[0].Until.After(time.Now().Add(31*time.Minute)) {
-		t.Fatalf("after snooze: active %+v, ended %+v", active, ended)
+	calls := mail.callsFor("snooze_message")
+	if len(calls) != 1 || calls[0].Project != project || calls[0].Agent != "BlueLake" || calls[0].MessageID != 81 {
+		t.Fatalf("snooze_message calls = %+v, want one for BlueLake's 81 in %s", calls, project)
 	}
-	if active[0].From != "RedStone" || active[0].Subject != "snooze me" {
-		t.Fatalf("the notice wasn't recorded from Agent Mail: %+v", active[0])
+	sentUntil, err := time.Parse(time.RFC3339, calls[0].Until)
+	if err != nil || !strings.HasSuffix(calls[0].Until, "Z") ||
+		sentUntil.Before(before.Add(30*time.Minute).Truncate(time.Second)) || sentUntil.After(time.Now().Add(30*time.Minute)) {
+		t.Fatalf("until sent = %q (%v), want now+30m as RFC3339 UTC", calls[0].Until, err)
 	}
-	events := parseRobotEvents(t, env.run(t, "execute", "--robot-events", "--events-recipient=BlueLake"))
-	if len(events) != 1 || events[0].MessageID != 81 {
-		t.Fatalf("events = %+v", events)
-	}
-
-	fetches := len(mail.callsFor("fetch_inbox"))
-	if run := env.snoozeAs("BlueLake", "81", "--until", "2h"); run.err != nil {
-		t.Fatalf("re-snooze: %v", run.err)
-	}
-	if again, _ := env.snoozes(t, project, "BlueLake"); len(again) != 1 || again[0].Until.Before(time.Now().Add(119*time.Minute)) {
-		t.Fatalf("re-snooze didn't replace the time: %+v", again)
-	}
-	if n := len(mail.callsFor("fetch_inbox")); n != fetches {
-		t.Fatalf("a message with a notice was checked with Agent Mail again: %d fetches, want %d", n, fetches)
+	saved := mail.snoozedUntil("BlueLake", 81)
+	if want := fmt.Sprintf("Snoozed message 81 until %s (in 30m).\n", saved.Format(time.RFC3339)); run.stdout != want {
+		t.Fatalf("stdout = %q, want %q", run.stdout, want)
 	}
 
 	run = env.snoozeAs("BlueLake", "81", "--until", "3h", "--json")
@@ -160,35 +170,44 @@ func TestClosure_MailSnoozeCommand(t *testing.T) {
 		SnoozedUntil time.Time `json:"snoozed_until"`
 	}
 	if run.err != nil || json.Unmarshal([]byte(run.stdout), &out) != nil || !out.Success || out.MessageID != 81 ||
-		out.Agent != "BlueLake" || out.Project != project || out.SnoozedUntil.Before(time.Now().Add(179*time.Minute)) {
-		t.Fatalf("json: %+v from %q, %v", out, run.stdout, run.err)
+		out.Agent != "BlueLake" || out.Project != project || !out.SnoozedUntil.Equal(mail.snoozedUntil("BlueLake", 81)) {
+		t.Fatalf("json: %+v from %q, %v; want Agent Mail's time %v", out, run.stdout, run.err, mail.snoozedUntil("BlueLake", 81))
 	}
-	standing, _ := env.snoozes(t, project, "BlueLake")
+
+	// No local 7-day limit: Agent Mail decides.
+	if run := env.snoozeAs("BlueLake", "81", "--until", "8d"); run.err != nil {
+		t.Fatalf("--until 8d: code %d, output %q", run.code, run.stdout+run.stderr)
+	}
+	standing := mail.snoozedUntil("BlueLake", 81)
+	if standing.Before(before.Add(8 * 24 * time.Hour).Truncate(time.Second)) {
+		t.Fatalf("after --until 8d the snooze ends %v", standing)
+	}
 
 	for _, tc := range []struct {
 		agent string
 		args  []string
 		want  string
 	}{
-		{"BlueLake", []string{"82", "--until", "30m"}, "message 82 isn't in BlueLake's Agent Mail inbox"},
-		{"BlueLake", []string{"999", "--until", "30m"}, "message 999 isn't in BlueLake's Agent Mail inbox"},
-		{"BlueLake", []string{"81", "--until", "2020-01-01T00:00:00Z"}, "snooze time must be in the future"},
+		{"BlueLake", []string{"81", "--until", "2020-01-01T00:00:00Z"}, "until must be a future ISO-8601 time"}, // Behavior 21
+		{"BlueLake", []string{"82", "--until", "30m"}, "message 82 is not addressed to BlueLake"},               // Behavior 22
+		{"SomeoneElse", []string{"81", "--until", "30m"}, "message 81 is not addressed to SomeoneElse"},         // Behavior 22
 		{"BlueLake", []string{"81", "--until", "soon"}, "--until must be an RFC3339 time"},
-		{"BlueLake", []string{"81", "--until", "8d"}, "snooze time can be at most 7 days ahead"}, // Loop 6, Behavior 9
 		{"BlueLake", []string{"0", "--until", "30m"}, "message id must be a positive number"},
 		{"", []string{"81", "--until", "30m"}, "no Agent Mail name found"},
-		{"SomeoneElse", []string{"81", "--until", "30m"}, "message 81 isn't in SomeoneElse's Agent Mail inbox"},
 	} {
 		run := env.snoozeAs(tc.agent, tc.args...)
-		if run.err == nil || !strings.Contains(run.stdout+run.stderr, tc.want) {
-			t.Errorf("%s %v: code %d, output %q; want an error with %q", tc.agent, tc.args, run.code, run.stdout+run.stderr, tc.want)
+		if run.code != 1 || !strings.Contains(run.stderr, tc.want) {
+			t.Errorf("%s %v: code %d, stderr %q; want exit 1 with %q", tc.agent, tc.args, run.code, run.stderr, tc.want)
 		}
 	}
-	if after, _ := env.snoozes(t, project, "BlueLake"); len(after) != 1 || !after[0].Until.Equal(standing[0].Until) {
-		t.Fatalf("an error changed the snooze: %+v, was %+v", after, standing)
+	if after := mail.snoozedUntil("BlueLake", 81); !after.Equal(standing) {
+		t.Fatalf("a refused snooze changed it: %v, was %v", after, standing)
 	}
-	if other, _ := env.snoozes(t, project, "RedStone"); len(other) != 0 {
-		t.Fatalf("RedStone has snoozes: %+v", other)
+	if other := mail.snoozedUntil("SomeoneElse", 81); !other.IsZero() {
+		t.Fatalf("a refused snooze saved one for SomeoneElse: %v", other)
+	}
+	if rows := env.attentionItemStates(t); rows != 0 {
+		t.Fatalf("state.db has %d attention_item_states rows; mail snoozes live in Agent Mail", rows)
 	}
 }
 
@@ -241,249 +260,6 @@ func TestParseSnoozeUntil_RoundTripProperty(t *testing.T) {
 	})
 }
 
-// seedMailNotice stores the mail notice for agent that the hook or the nudge
-// records when it announces a message, at ts and expiring at expires, and
-// returns its cursor.
-func seedMailNotice(t *testing.T, store *state.Store, project, agent string, id int64, from, subject string, ts, expires time.Time) int64 {
-	t.Helper()
-	cursor, _, err := store.AppendAddressedAttentionEvent(&state.StoredAttentionEvent{
-		Ts: ts, Category: "mail", EventType: "mail.received", Source: "agent_mail",
-		Actionability: "interesting", Severity: "info", Summary: "mail for " + agent,
-		Details:   fmt.Sprintf(`{"from":%q,"subject":%q,"message_id":%d}`, from, subject, id),
-		ExpiresAt: &expires, RecipientProject: project, RecipientAgent: agent, MessageID: &id,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cursor
-}
-
-// seedEndedSnooze stores a mail notice for agent whose snooze ended a minute
-// before now, as a snooze that ran out leaves it.
-func seedEndedSnooze(t *testing.T, store *state.Store, project, agent string, id int64, from, subject string, now time.Time) {
-	t.Helper()
-	ts := now.Add(-time.Hour)
-	cursor := seedMailNotice(t, store, project, agent, id, from, subject, ts, ts.Add(7*24*time.Hour))
-	until := now.Add(-time.Minute)
-	if err := store.UpsertAttentionItemState(&state.AttentionItemState{ItemKey: fmt.Sprintf("cursor:%d", cursor), State: state.AttentionStateSnoozed, SnoozedUntil: &until}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// fakeSnoozes is a snoozeReader with fixed lists.
-type fakeSnoozes struct {
-	active, ended []state.SnoozedMessage
-	err           error
-}
-
-func (f fakeSnoozes) SnoozedMessages(string, string, time.Time) ([]state.SnoozedMessage, []state.SnoozedMessage, error) {
-	return f.active, f.ended, f.err
-}
-
-func announcedIDs(items []announceItem) (ids []int, ended []int) {
-	for _, it := range items {
-		ids = append(ids, it.msg.ID)
-		if it.ended != nil {
-			ended = append(ended, it.msg.ID)
-		}
-	}
-	return ids, ended
-}
-
-// Loop 6, Behavior 11: the shared step drops active snoozes and adds ended
-// ones from the store, with their sender and subject, once each.
-func TestMailToAnnounce(t *testing.T) {
-	now := time.Now().UTC()
-	snoozes := fakeSnoozes{
-		active: []state.SnoozedMessage{{MessageID: 52}},
-		ended:  []state.SnoozedMessage{{MessageID: 53, From: "GreenCastle", Subject: "come back", ItemKey: "cursor:9"}},
-	}
-	msgs := []agentmail.InboxMessage{{ID: 51, From: "RedStone", Subject: "new"}, {ID: 52, Subject: "held"}}
-	items := mailToAnnounce(snoozes, "/p", "BlueLake", msgs, now)
-	ids, ended := announcedIDs(items)
-	if fmt.Sprint(ids) != "[51 53]" || fmt.Sprint(ended) != "[53]" {
-		t.Fatalf("ids %v, ended %v; want [51 53] and [53]", ids, ended)
-	}
-	if back := items[1]; back.msg.From != "GreenCastle" || back.msg.Subject != "come back" || back.ended.ItemKey != "cursor:9" {
-		t.Fatalf("returned item = %+v", back)
-	}
-
-	// Fetched as well: listed once, as the ended snooze.
-	items = mailToAnnounce(snoozes, "/p", "BlueLake", append(msgs, agentmail.InboxMessage{ID: 53, From: "GreenCastle", Subject: "come back"}), now)
-	if ids, ended := announcedIDs(items); fmt.Sprint(ids) != "[51 53]" || fmt.Sprint(ended) != "[53]" {
-		t.Fatalf("with 53 fetched: ids %v, ended %v", ids, ended)
-	}
-
-	// A store read error leaves the fetched mail as it is (Fail Open).
-	items = mailToAnnounce(fakeSnoozes{err: errors.New("busy")}, "/p", "BlueLake", msgs, now)
-	if ids, ended := announcedIDs(items); fmt.Sprint(ids) != "[51 52]" || len(ended) != 0 {
-		t.Fatalf("on a read error: ids %v, ended %v", ids, ended)
-	}
-}
-
-// Behavior 11 property: the result is the fetched mail minus active snoozes,
-// plus ended snoozes, each id once. Loop 10, Behavior 2: with a random
-// created time per message, plain mail too old to announce is left out too.
-func TestMailToAnnounce_Property(t *testing.T) {
-	now := time.Now().UTC()
-	rapid.Check(t, func(rt *rapid.T) {
-		ids := rapid.SliceOfNDistinct(rapid.IntRange(1, 20), 0, 20, rapid.ID).Draw(rt, "fetched")
-		var msgs []agentmail.InboxMessage
-		tooOld := map[int]bool{}
-		for _, id := range ids {
-			msg := agentmail.InboxMessage{ID: id}
-			if rapid.Bool().Draw(rt, fmt.Sprintf("dated-%d", id)) {
-				age := time.Duration(rapid.Int64Range(-30*24*int64(time.Hour), 30*24*int64(time.Hour)).Draw(rt, fmt.Sprintf("age-%d", id)))
-				msg.CreatedTS = agentmail.FlexTime{Time: now.Add(-age)}
-				tooOld[id] = age > state.ToldRecordRetention
-			}
-			msgs = append(msgs, msg)
-		}
-		var snoozes fakeSnoozes
-		kind := map[int]string{}
-		for id := 1; id <= 20; id++ {
-			switch rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("snooze-%d", id)) {
-			case 1:
-				snoozes.active = append(snoozes.active, state.SnoozedMessage{MessageID: int64(id)})
-				kind[id] = "active"
-			case 2:
-				snoozes.ended = append(snoozes.ended, state.SnoozedMessage{MessageID: int64(id)})
-				kind[id] = "ended"
-			}
-		}
-		want := map[int]bool{}
-		for _, id := range ids {
-			if kind[id] == "" && !tooOld[id] {
-				want[id] = true
-			}
-		}
-		for id, k := range kind {
-			if k == "ended" {
-				want[id] = true
-			}
-		}
-		items := mailToAnnounce(snoozes, "/p", "BlueLake", msgs, now)
-		for _, it := range items {
-			if it.ended == nil && tooOldToAnnounce(it.msg.CreatedTS.Time, now) {
-				rt.Fatalf("plain item #%d is too old to announce (created %s)", it.msg.ID, it.msg.CreatedTS.Time)
-			}
-		}
-		got, _ := announcedIDs(items)
-		seen := map[int]bool{}
-		for _, id := range got {
-			if seen[id] || !want[id] {
-				rt.Fatalf("got %v, want the set %v", got, want)
-			}
-			seen[id] = true
-		}
-		if len(seen) != len(want) {
-			rt.Fatalf("got %v, want the set %v", got, want)
-		}
-	})
-}
-
-// Behavior 11: the hook claims an ended snooze through the store and names it
-// in the reminder, even with no new mail.
-func TestClaimUnread_EndedSnooze(t *testing.T) {
-	mail := newFakeAgentMail(t)
-	withHookTestEnv(t, mail, "BlueLake")
-	store, err := openProcessStateStore()
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	seedEndedSnooze(t, store, "/proj", "BlueLake", 53, "GreenCastle", "come back", now)
-	mail.addMessage("BlueLake", agentmail.InboxMessage{ID: 51, From: "RedStone", Subject: "new"})
-
-	var out bytes.Buffer
-	runAgentHookStop(strings.NewReader("{}"), &out, "/proj")
-	reason := parseStopDecision(t, out.String()).Reason
-	if !strings.Contains(reason, "[#51] from RedStone: new") || !strings.Contains(reason, "[#53] from GreenCastle: come back") {
-		t.Fatalf("reason = %q; want both", reason)
-	}
-	if rec, _ := store.GetToldRecord("/proj", "BlueLake", 53); rec == nil || rec.ToldBy != state.ToldByStopHook {
-		t.Fatalf("told record for 53 = %+v", rec)
-	}
-	if _, ended, _ := store.SnoozedMessages("/proj", "BlueLake", time.Now()); len(ended) != 0 {
-		t.Fatalf("the snooze wasn't cleared: %+v", ended)
-	}
-	out.Reset()
-	runAgentHookStop(strings.NewReader("{}"), &out, "/proj")
-	if out.Len() != 0 {
-		t.Fatalf("second run printed %q", out.String())
-	}
-}
-
-// Loop 10, Behavior 2: the shared step leaves out plain mail more than
-// ToldRecordRetention old, keeps mail with no time or a future time, in order,
-// and does so even when the snoozes can't be read.
-func TestMailToAnnounce_AgeCutoff(t *testing.T) {
-	now := time.Now().UTC()
-	at := func(d time.Duration) agentmail.FlexTime { return agentmail.FlexTime{Time: now.Add(d)} }
-	msgs := []agentmail.InboxMessage{
-		{ID: 61, CreatedTS: at(-8 * 24 * time.Hour)},
-		{ID: 62, CreatedTS: at(-6 * 24 * time.Hour)},
-		{ID: 63},
-		{ID: 64, CreatedTS: at(time.Hour)},
-	}
-	if ids, _ := announcedIDs(mailToAnnounce(fakeSnoozes{}, "/p", "BlueLake", msgs, now)); fmt.Sprint(ids) != "[62 63 64]" {
-		t.Fatalf("ids = %v, want [62 63 64]", ids)
-	}
-	if ids, _ := announcedIDs(mailToAnnounce(fakeSnoozes{err: errors.New("busy")}, "/p", "BlueLake", msgs, now)); fmt.Sprint(ids) != "[62 63 64]" {
-		t.Fatalf("on a read error: ids = %v, want [62 63 64]", ids)
-	}
-}
-
-// Loop 10, Behavior 9: a message back from a snooze is kept whatever its age,
-// once, marked ended, as the fetched message in its fetched place.
-func TestMailToAnnounce_EndedSnoozeIgnoresAge(t *testing.T) {
-	now := time.Now().UTC()
-	created := agentmail.FlexTime{Time: now.Add(-8 * 24 * time.Hour)}
-	snoozes := fakeSnoozes{ended: []state.SnoozedMessage{{MessageID: 910, From: "GreenCastle", Subject: "late"}}}
-	msgs := []agentmail.InboxMessage{
-		{ID: 910, From: "GreenCastle", Subject: "late", Importance: "high", CreatedTS: created},
-		{ID: 911, From: "RedStone", Subject: "fresh", CreatedTS: agentmail.FlexTime{Time: now}},
-	}
-	items := mailToAnnounce(snoozes, "/p", "BlueLake", msgs, now)
-	ids, ended := announcedIDs(items)
-	if fmt.Sprint(ids) != "[910 911]" || fmt.Sprint(ended) != "[910]" {
-		t.Fatalf("ids %v ended %v; want [910 911] and [910]", ids, ended)
-	}
-	if got := items[0].msg; got.Importance != "high" || !got.CreatedTS.Time.Equal(created.Time) {
-		t.Fatalf("returned item = %+v; want the fetched message", got)
-	}
-}
-
-// Behavior 9 property: every ended snooze is returned exactly once, marked
-// ended, whatever the age of its fetched message, and fetched or not.
-func TestMailToAnnounce_EndedSnoozeAgeProperty(t *testing.T) {
-	now := time.Now().UTC()
-	rapid.Check(t, func(rt *rapid.T) {
-		ids := rapid.SliceOfNDistinct(rapid.IntRange(1, 20), 1, 20, rapid.ID).Draw(rt, "ended")
-		var snoozes fakeSnoozes
-		var msgs []agentmail.InboxMessage
-		for _, id := range ids {
-			snoozes.ended = append(snoozes.ended, state.SnoozedMessage{MessageID: int64(id)})
-			if rapid.Bool().Draw(rt, fmt.Sprintf("fetched-%d", id)) {
-				age := time.Duration(rapid.Int64Range(-30*24*int64(time.Hour), 30*24*int64(time.Hour)).Draw(rt, fmt.Sprintf("age-%d", id)))
-				msgs = append(msgs, agentmail.InboxMessage{ID: id, CreatedTS: agentmail.FlexTime{Time: now.Add(-age)}})
-			}
-		}
-		count := map[int]int{}
-		for _, it := range mailToAnnounce(snoozes, "/p", "BlueLake", msgs, now) {
-			if it.ended == nil {
-				rt.Fatalf("#%d returned unmarked", it.msg.ID)
-			}
-			count[it.msg.ID]++
-		}
-		for _, id := range ids {
-			if count[id] != 1 {
-				rt.Fatalf("#%d returned %d times, want 1 (counts %v)", id, count[id], count)
-			}
-		}
-	})
-}
-
 // waitTypedCount waits until want appears n times in the stand-in's typed
 // file, and returns the file.
 func waitTypedCount(t *testing.T, agents *screenAgents, pid, want string, n int, within time.Duration) string {
@@ -501,8 +277,10 @@ func waitTypedCount(t *testing.T, agents *screenAgents, pid, want string, n int,
 	}
 }
 
-// Loop 6, Behavior 12: a snooze that ends while the agent is idle returns in
-// one reminder, and nothing more follows, from the nudge or the hook.
+// Loop 6, Behavior 12 (Loop 8: the snooze is saved in Agent Mail, and the
+// nudge finds the return through fetch_inbox announceable_only): a snooze
+// that ends while the agent is idle returns in one reminder, and nothing more
+// follows, from the nudge or the hook.
 func TestClosure_SnoozeReturnsOnce(t *testing.T) {
 	mail := newFakeAgentMail(t)
 	env := newClosureEnv(t)
@@ -514,7 +292,7 @@ func TestClosure_SnoozeReturnsOnce(t *testing.T) {
 	const entry = "[#95] from RedStone: come back"
 	waitTypedCount(t, agents, pid, entry, 1, 15*time.Second)
 	agents.setScreen(t, pid, "cc_idle.txt")
-	first := env.told(t, env.projectDir("returnonce"), agent, 95)
+	first, _ := mail.notice(agent, 95)
 
 	snoozeInSession(t, env, "returnonce", agent, 95, "4s")
 	time.Sleep(2 * time.Second)
@@ -523,8 +301,8 @@ func TestClosure_SnoozeReturnsOnce(t *testing.T) {
 	}
 	waitTypedCount(t, agents, pid, entry, 2, 12*time.Second)
 	agents.setScreen(t, pid, "cc_idle.txt")
-	if rec := env.told(t, env.projectDir("returnonce"), agent, 95); rec == nil || rec.ToldBy != state.ToldByIdleNudge || !rec.ToldAt.After(first.ToldAt) {
-		t.Fatalf("told record after the return = %+v, first %+v", rec, first)
+	if n, ok := mail.notice(agent, 95); !ok || n.ToldBy != agentmail.ToldByNtmIdleNudge || !n.ToldAt.After(first.ToldAt) {
+		t.Fatalf("claim after the return = %+v, first %+v", n, first)
 	}
 	time.Sleep(3 * time.Second)
 	if n := strings.Count(agents.typed(t, pid), entry); n != 2 {
@@ -535,8 +313,9 @@ func TestClosure_SnoozeReturnsOnce(t *testing.T) {
 	}
 }
 
-// Loop 6, Behavior 13: a snooze that ends during a turn is told at the turn
-// end, and the nudge doesn't repeat it once the agent is idle.
+// Loop 6, Behavior 13 (Loop 8: snooze in Agent Mail): a snooze that ends
+// during a turn is told at the turn end, and the nudge doesn't repeat it once
+// the agent is idle.
 func TestClosure_SnoozeEndsMidTurn(t *testing.T) {
 	mail := newFakeAgentMail(t)
 	env := newClosureEnv(t)
@@ -565,8 +344,9 @@ func TestClosure_SnoozeEndsMidTurn(t *testing.T) {
 	}
 }
 
-// Loop 6, Behavior 14: a monitor restart keeps the snooze, which lives in
-// state.db, and the message returns on time.
+// Loop 6, Behavior 14 (Loop 8: the snooze lives in Agent Mail, so the monitor
+// keeps none of it): a monitor restart neither types the snoozed message early
+// nor loses its return, which comes on time.
 func TestClosure_SnoozeSurvivesMonitorRestart(t *testing.T) {
 	mail := newFakeAgentMail(t)
 	env := newClosureEnv(t)
@@ -602,7 +382,8 @@ func snoozeInSession(t *testing.T, env *closureEnv, session, agent string, id in
 }
 
 // Loop 6, Behavior 6: the Stop hook leaves out an actively snoozed message,
-// which was never told before it was snoozed, so only the snooze hides it.
+// which was never told before it was snoozed, so only the snooze (saved in
+// Agent Mail, Loop 8) hides it.
 func TestClosure_HookSkipsSnoozed(t *testing.T) {
 	mail := newFakeAgentMail(t)
 	env := newClosureEnv(t)
@@ -621,13 +402,14 @@ func TestClosure_HookSkipsSnoozed(t *testing.T) {
 	if out := runStopHook(t, env, "hooksnooze", agent); out != "" {
 		t.Fatalf("hook with only snoozed mail printed %q", out)
 	}
-	if rec := env.told(t, env.projectDir("hooksnooze"), agent, 91); rec != nil {
-		t.Fatalf("the snoozed message was claimed: %+v", rec)
+	if n, ok := mail.notice(agent, 91); ok {
+		t.Fatalf("the snoozed message was claimed: %+v", n)
 	}
 }
 
 // Loop 6, Behavior 7: the nudge leaves out an actively snoozed message, and
-// with only snoozed mail types nothing.
+// with only snoozed mail types nothing (Loop 8: the snooze is in Agent Mail,
+// and fetch_inbox announceable_only leaves it out).
 func TestClosure_NudgeSkipsSnoozed(t *testing.T) {
 	t.Run("with other mail", func(t *testing.T) {
 		mail := newFakeAgentMail(t)
@@ -644,8 +426,8 @@ func TestClosure_NudgeSkipsSnoozed(t *testing.T) {
 		if !strings.Contains(got, "[#94]") || strings.Contains(got, "snooze me") || strings.Contains(got, "[#93]") {
 			t.Fatalf("typed = %q; want only message 94", got)
 		}
-		if rec := env.told(t, env.projectDir("nudgesnooze"), agent, 93); rec != nil {
-			t.Fatalf("the snoozed message was claimed: %+v", rec)
+		if n, ok := mail.notice(agent, 93); ok {
+			t.Fatalf("the snoozed message was claimed: %+v", n)
 		}
 	})
 	t.Run("only snoozed mail", func(t *testing.T) {
@@ -659,11 +441,11 @@ func TestClosure_NudgeSkipsSnoozed(t *testing.T) {
 		fetchesBefore := len(mail.callsFor("fetch_inbox"))
 		env.startMonitor(t, "onlysnooze")
 		time.Sleep(3 * time.Second)
-		if typed := agents.typed(t, pid); strings.Contains(typed, "new message") {
+		if typed := agents.typed(t, pid); strings.Contains(typed, fakeReminderStart) {
 			t.Fatalf("typed a reminder for snoozed mail: %q", typed)
 		}
-		if rec := env.told(t, env.projectDir("onlysnooze"), agent, 95); rec != nil {
-			t.Fatalf("the snoozed message was claimed: %+v", rec)
+		if n, ok := mail.notice(agent, 95); ok {
+			t.Fatalf("the snoozed message was claimed: %+v", n)
 		}
 		if len(mail.callsFor("fetch_inbox")) == fetchesBefore {
 			t.Fatal("the monitor never polled, so this test proves nothing")

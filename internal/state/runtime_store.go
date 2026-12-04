@@ -46,7 +46,6 @@ type RuntimeGCResult struct {
 	ExpiredAttentionEvents int64 `json:"expired_attention_events"`
 	ExpiredAuditEvents     int64 `json:"expired_audit_events"`
 	ExpiredAuditDecisions  int64 `json:"expired_audit_decisions"`
-	ExpiredToldRecords     int64 `json:"expired_told_records"`
 }
 
 // DefaultRuntimeGCConfig returns conservative cleanup windows for routine maintenance.
@@ -1364,9 +1363,6 @@ func (s *Store) RunGC(cfg RuntimeGCConfig) (RuntimeGCResult, error) {
 	if result.ExpiredAuditDecisions, err = s.GCExpiredAuditDecisions(); err != nil {
 		return result, err
 	}
-	if result.ExpiredToldRecords, err = s.GCExpiredToldRecords(); err != nil {
-		return result, err
-	}
 	return result, nil
 }
 
@@ -2023,27 +2019,20 @@ func upsertAttentionItemStateExec(exec sqlExecer, item *AttentionItemState, now 
 	return nil
 }
 
-// SnoozeLimit is the longest snooze. Attention events last as long as told
-// records, so a longer snooze would end after its notice was gone.
-const SnoozeLimit = ToldRecordRetention
-
-// SnoozeReturnMargin is how long before its notice expires a snooze must end,
-// so the return is seen while the notice still exists (SnoozedMessages reads
-// only live notices).
-const SnoozeReturnMargin = time.Hour
+// SnoozeLimit is the longest snooze. It matches the 7-day attention event
+// retention, so a longer snooze would end after its notice was gone.
+const SnoozeLimit = 7 * 24 * time.Hour
 
 var (
 	// ErrSnoozeNotInFuture is returned for a snooze time at or before now.
 	ErrSnoozeNotInFuture = errors.New("snooze time must be in the future")
 	// ErrSnoozeTooLong is returned for a snooze time more than SnoozeLimit ahead.
 	ErrSnoozeTooLong = errors.New("snooze time can be at most 7 days ahead")
-	// ErrSnoozePastNotice is returned for a snooze that would end after its
-	// notice expires.
-	ErrSnoozePastNotice = errors.New("snooze would end after its notice expires")
 )
 
-// ValidateSnoozeUntil is the snooze time rule for every caller: the operator
-// API and an agent's ntm mail snooze.
+// ValidateSnoozeUntil is the snooze time rule for attention items snoozed
+// through the operator API. (Agent Mail messages are snoozed in Agent Mail,
+// which has its own rule.)
 func ValidateSnoozeUntil(until, now time.Time) error {
 	if !until.After(now) {
 		return ErrSnoozeNotInFuture
@@ -2068,146 +2057,57 @@ func SnoozeAttentionItem(item *AttentionItemState, until, now time.Time) error {
 	return nil
 }
 
-// ErrNoAddressedEvent means there is no mail notice for this project, agent
-// and message.
-var ErrNoAddressedEvent = errors.New("no mail notice for this agent and message")
-
-// SnoozeRequest is one agent's snooze of one Agent Mail message.
-type SnoozeRequest struct {
+// MailSnooze is one agent's active snooze of one Agent Mail message, as ntm
+// kept it on attention items before Agent Mail kept snoozes.
+type MailSnooze struct {
 	ProjectKey string
 	AgentName  string
 	MessageID  int64
 	Until      time.Time
-	Now        time.Time
 }
 
-// SnoozeAddressedMessage saves a snooze on the agent's own notice for a
-// message: its item state and an audit record, in one transaction. A rejected
-// time, or a message with no notice for this agent, writes nothing. It returns
-// the saved time.
-func (s *Store) SnoozeAddressedMessage(req SnoozeRequest) (time.Time, error) {
-	if err := ValidateSnoozeUntil(req.Until, req.Now); err != nil {
-		return time.Time{}, err
-	}
-	event, err := s.GetAddressedAttentionEvent(req.ProjectKey, req.AgentName, req.MessageID)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if event == nil {
-		return time.Time{}, ErrNoAddressedEvent
-	}
-	if event.ExpiresAt != nil {
-		if latest := event.ExpiresAt.Add(-SnoozeReturnMargin); req.Until.After(latest) {
-			return time.Time{}, fmt.Errorf("%w: message %d's notice expires at %s; snooze until %s at the latest",
-				ErrSnoozePastNotice, req.MessageID, event.ExpiresAt.UTC().Format(time.RFC3339), latest.UTC().Format(time.RFC3339))
-		}
-	}
-	itemKey := attentionItemKeyForEvent(event.DedupKey, event.Cursor)
-	prior, err := s.GetAttentionItemState(itemKey)
-	if err != nil {
-		return time.Time{}, err
-	}
-	item := AttentionItemState{ItemKey: itemKey, DedupKey: event.DedupKey}
-	if prior != nil {
-		item = *prior
-	}
-	previous, err := json.Marshal(item)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("snooze: encode previous state: %w", err)
-	}
-	if err := SnoozeAttentionItem(&item, req.Until, req.Now); err != nil {
-		return time.Time{}, err
-	}
-	next, err := json.Marshal(item)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("snooze: encode new state: %w", err)
-	}
-	agent := strings.TrimSpace(req.AgentName)
-	err = s.Transaction(func(tx *Tx) error {
-		if err := tx.UpsertAttentionItemState(&item); err != nil {
-			return err
-		}
-		_, err := tx.RecordAuditEvent(&AuditEvent{
-			Ts:              req.Now.UTC(),
-			ActorType:       "agent",
-			ActorID:         agent,
-			ActorOrigin:     "ntm mail snooze",
-			Category:        "attention",
-			EventType:       "snooze",
-			Severity:        event.Severity,
-			EntityType:      "attention_item",
-			EntityID:        itemKey,
-			PreviousState:   string(previous),
-			NewState:        string(next),
-			ChangeSummary:   fmt.Sprintf("snooze attention item %s until %s", itemKey, item.SnoozedUntil.Format(time.RFC3339)),
-			DisclosureState: "visible",
-			RetentionClass:  RetentionClassStandard,
-		})
-		return err
-	})
-	if err != nil {
-		return time.Time{}, fmt.Errorf("save snooze: %w", err)
-	}
-	return *item.SnoozedUntil, nil
-}
-
-// SnoozedMessage is one snoozed Agent Mail message on an agent's notice.
-type SnoozedMessage struct {
-	Cursor    int64
-	ItemKey   string
-	MessageID int64
-	From      string
-	Subject   string
-	Until     time.Time
-}
-
-// SnoozedMessages lists an agent's snoozed messages in a project, split at
-// now into active snoozes and ended ones, in cursor order. Matching follows
-// GetAddressedAttentionEvent: the agent without case, and only notices that
-// haven't expired. The join key is attentionItemKeyForEvent's.
-func (s *Store) SnoozedMessages(project, agent string, now time.Time) (active, ended []SnoozedMessage, err error) {
+// ActiveMailSnoozes lists every agent's snoozes that end after now, in every
+// project, in project, agent and message order, for the one-time import into
+// Agent Mail: mail notices that haven't expired, joined to their snoozed item
+// by attentionItemKeyForEvent's key.
+func (s *Store) ActiveMailSnoozes(now time.Time) ([]MailSnooze, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return activeMailSnoozes(s.db, now)
+}
 
-	rows, err := s.db.Query(`
-		SELECT e.cursor, s.item_key, e.message_id, COALESCE(e.details, ''), s.snoozed_until
+func activeMailSnoozes(db tableQuerier, now time.Time) ([]MailSnooze, error) {
+	rows, err := db.Query(`
+		SELECT e.recipient_project, e.recipient_agent, e.message_id, s.snoozed_until
 		FROM attention_events e
 		JOIN attention_item_states s ON s.item_key = CASE
 			WHEN TRIM(COALESCE(e.dedup_key, '')) != '' THEN 'dedup:' || TRIM(e.dedup_key)
 			ELSE 'cursor:' || e.cursor END
-		WHERE e.recipient_project = ?
-		  AND e.recipient_agent = ? COLLATE NOCASE
-		  AND e.message_id IS NOT NULL
+		WHERE e.message_id IS NOT NULL
+		  AND COALESCE(e.recipient_project, '') != ''
+		  AND COALESCE(e.recipient_agent, '') != ''
 		  AND (e.expires_at IS NULL OR e.expires_at >= datetime('now'))
 		  AND s.state = ?
 		  AND s.snoozed_until IS NOT NULL
-		ORDER BY e.cursor ASC`, project, strings.TrimSpace(agent), AttentionStateSnoozed)
+		ORDER BY e.recipient_project, e.recipient_agent, e.message_id`, AttentionStateSnoozed)
 	if err != nil {
-		return nil, nil, fmt.Errorf("snoozed messages: %w", err)
+		return nil, fmt.Errorf("active mail snoozes: %w", err)
 	}
 	defer rows.Close()
+	var snoozes []MailSnooze
 	for rows.Next() {
 		var (
-			m       SnoozedMessage
-			details string
-			until   sql.NullTime
+			m     MailSnooze
+			until sql.NullTime
 		)
-		if err := rows.Scan(&m.Cursor, &m.ItemKey, &m.MessageID, &details, &until); err != nil {
-			return nil, nil, fmt.Errorf("snoozed messages: %w", err)
+		if err := rows.Scan(&m.ProjectKey, &m.AgentName, &m.MessageID, &until); err != nil {
+			return nil, fmt.Errorf("active mail snoozes: %w", err)
 		}
-		var fields struct {
-			From    string `json:"from"`
-			Subject string `json:"subject"`
-		}
-		_ = json.Unmarshal([]byte(details), &fields) // a notice without details still counts
-		m.From, m.Subject, m.Until = fields.From, fields.Subject, until.Time.UTC()
-		if m.Until.After(now) {
-			active = append(active, m)
-		} else {
-			ended = append(ended, m)
+		if m.Until = until.Time.UTC(); m.Until.After(now) {
+			snoozes = append(snoozes, m)
 		}
 	}
-	return active, ended, rows.Err()
+	return snoozes, rows.Err()
 }
 
 // ResolveAttentionItemKey returns the stable operator-state key for an attention cursor.
@@ -2436,26 +2336,15 @@ func (s *Store) GCExpiredEvents() (int64, error) {
 }
 
 // =============================================================================
-// Told Record Operations
+// Told Records (import only)
 // =============================================================================
 
-// ToldRecordRetention matches the attention event retention. A message told
-// longer ago than this can be told again.
-const ToldRecordRetention = 7 * 24 * time.Hour
+// Agent Mail keeps which messages each agent was told about. ntm's own
+// told_records table (migration 018) is only read, once, to import its rows
+// into Agent Mail before migration 019 drops it (see ToldImport).
 
-// ToldByStopHook is the told_by value for the turn-end Stop hook.
-const ToldByStopHook = "stop_hook"
-
-// ToldByIdleNudge is the told_by value for the monitor's idle nudge.
-const ToldByIdleNudge = "idle_nudge"
-
-// toldAtText is how told_at is stored. Claims and releases must agree on it,
-// because a release matches the claim's moment exactly.
-func toldAtText(t time.Time) string {
-	return t.UTC().Format(time.RFC3339)
-}
-
-// ToldRecord says an agent was told about one Agent Mail message.
+// ToldRecord says an agent was told about one Agent Mail message. ToldBy is
+// the raw value ntm stored ("stop_hook" or "idle_nudge").
 type ToldRecord struct {
 	ProjectKey string
 	AgentName  string
@@ -2464,174 +2353,51 @@ type ToldRecord struct {
 	ToldAt     time.Time
 }
 
-// ClaimToldRecord records that an agent was told about a message. It reports
-// true only for the first claim of a project, agent and message, with the agent
-// compared without case. A record past retention counts as gone, so its message
-// can be claimed again. The claim is one statement, so two processes claiming
-// the same key at once can't both win.
-func (s *Store) ClaimToldRecord(rec ToldRecord) (bool, error) {
-	agent := strings.TrimSpace(rec.AgentName)
-	if rec.ProjectKey == "" || agent == "" || rec.MessageID <= 0 {
-		return false, fmt.Errorf("claim told record: need a project, an agent and a message id, got %q %q %d",
-			rec.ProjectKey, rec.AgentName, rec.MessageID)
-	}
-	toldAt := rec.ToldAt.UTC()
-	cutoff := toldAt.Add(-ToldRecordRetention)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	result, err := s.db.Exec(`
-		INSERT INTO told_records (project_key, agent_name, message_id, told_by, told_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (project_key, agent_name, message_id) DO UPDATE SET
-			told_by = excluded.told_by,
-			told_at = excluded.told_at
-		WHERE told_records.told_at < ?`,
-		rec.ProjectKey, agent, rec.MessageID, rec.ToldBy, toldAtText(toldAt), toldAtText(cutoff))
-	won, err := rowsAffected(result, err, "claim told record")
-	return won == 1, err
+// tableQuerier is a database or a transaction, for reads that list rows.
+type tableQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+	Query(query string, args ...any) (*sql.Rows, error)
 }
 
-// ReleaseToldRecord deletes a claim made by the same writer at the same moment,
-// so a reminder that failed to reach the agent can be tried again. Another
-// writer's claim, or one from another moment, stays. A missing record is not
-// an error.
-func (s *Store) ReleaseToldRecord(rec ToldRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	_, err := s.db.Exec(`
-		DELETE FROM told_records
-		WHERE project_key = ? AND agent_name = ? AND message_id = ? AND told_by = ? AND told_at = ?`,
-		rec.ProjectKey, strings.TrimSpace(rec.AgentName), rec.MessageID, rec.ToldBy, toldAtText(rec.ToldAt))
-	if err != nil {
-		return fmt.Errorf("release told record: %w", err)
-	}
-	return nil
-}
-
-// GetToldRecord returns the told record for one message, with the agent
-// compared without case, or nil when the agent wasn't told about it.
-func (s *Store) GetToldRecord(projectKey, agentName string, messageID int64) (*ToldRecord, error) {
+// ToldRecordsToImport lists every told record, in project, agent and message
+// order, for the one-time import into Agent Mail. It lists nothing once the
+// told_records table is gone.
+func (s *Store) ToldRecordsToImport() ([]ToldRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return getToldRecord(s.db, projectKey, agentName, messageID)
+	return toldRecordsToImport(s.db)
 }
 
-// rowQuerier is a database or a transaction, for reads both need.
-type rowQuerier interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
-
-func getToldRecord(db rowQuerier, projectKey, agentName string, messageID int64) (*ToldRecord, error) {
-	rec := ToldRecord{}
-	var toldAt string
-	err := db.QueryRow(`
-		SELECT project_key, agent_name, message_id, told_by, told_at FROM told_records
-		WHERE project_key = ? AND agent_name = ? AND message_id = ?`,
-		projectKey, strings.TrimSpace(agentName), messageID,
-	).Scan(&rec.ProjectKey, &rec.AgentName, &rec.MessageID, &rec.ToldBy, &toldAt)
-	if errors.Is(err, sql.ErrNoRows) {
+func toldRecordsToImport(db tableQuerier) ([]ToldRecord, error) {
+	var tables int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'told_records'`).Scan(&tables); err != nil {
+		return nil, fmt.Errorf("told records to import: %w", err)
+	}
+	if tables == 0 {
 		return nil, nil
 	}
+	rows, err := db.Query(`
+		SELECT project_key, agent_name, message_id, told_by, told_at FROM told_records
+		ORDER BY project_key, agent_name, message_id`)
 	if err != nil {
-		return nil, fmt.Errorf("get told record: %w", err)
+		return nil, fmt.Errorf("told records to import: %w", err)
 	}
-	if rec.ToldAt, err = time.Parse(time.RFC3339, toldAt); err != nil {
-		return nil, fmt.Errorf("get told record: parse told_at %q: %w", toldAt, err)
+	defer rows.Close()
+	var records []ToldRecord
+	for rows.Next() {
+		var (
+			rec    ToldRecord
+			toldAt string
+		)
+		if err := rows.Scan(&rec.ProjectKey, &rec.AgentName, &rec.MessageID, &rec.ToldBy, &toldAt); err != nil {
+			return nil, fmt.Errorf("told records to import: %w", err)
+		}
+		if rec.ToldAt, err = time.Parse(time.RFC3339, toldAt); err != nil {
+			return nil, fmt.Errorf("told records to import: parse told_at %q: %w", toldAt, err)
+		}
+		records = append(records, rec)
 	}
-	return &rec, nil
-}
-
-// EndedSnoozeClaim is a won claim on an ended snooze. A caller whose reminder
-// doesn't reach the agent gives it to ReleaseEndedSnoozeClaim.
-type EndedSnoozeClaim struct {
-	Snooze   SnoozedMessage
-	Told     ToldRecord
-	Previous *ToldRecord // the told record this claim replaced, if any
-}
-
-// ClaimEndedSnooze takes an ended snooze for one reminder. In one transaction
-// it clears the snooze and replaces the message's told record with rec. One
-// caller wins. The others, and a caller whose snooze isn't over or was snoozed
-// again, get nil. The transaction starts with the conditional update, so it
-// holds the write lock before it reads anything, and a caller in another
-// process waits for it rather than failing on a stale read.
-func (s *Store) ClaimEndedSnooze(snooze SnoozedMessage, rec ToldRecord) (*EndedSnoozeClaim, error) {
-	rec.AgentName = strings.TrimSpace(rec.AgentName)
-	rec.ToldAt = rec.ToldAt.UTC()
-	var claim *EndedSnoozeClaim
-	err := s.Transaction(func(tx *Tx) error {
-		result, err := tx.tx.Exec(`
-			UPDATE attention_item_states SET state = ?, snoozed_until = NULL, updated_at = ?
-			WHERE item_key = ? AND state = ? AND snoozed_until IS NOT NULL AND snoozed_until <= ?`,
-			AttentionStateNew, rec.ToldAt, snooze.ItemKey, AttentionStateSnoozed, rec.ToldAt)
-		changed, err := rowsAffected(result, err, "claim ended snooze")
-		if err != nil || changed != 1 {
-			return err
-		}
-		previous, err := getToldRecord(tx.tx, rec.ProjectKey, rec.AgentName, rec.MessageID)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.tx.Exec(`
-			INSERT INTO told_records (project_key, agent_name, message_id, told_by, told_at)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (project_key, agent_name, message_id) DO UPDATE SET
-				told_by = excluded.told_by,
-				told_at = excluded.told_at`,
-			rec.ProjectKey, rec.AgentName, rec.MessageID, rec.ToldBy, toldAtText(rec.ToldAt)); err != nil {
-			return fmt.Errorf("claim ended snooze: replace told record: %w", err)
-		}
-		claim = &EndedSnoozeClaim{Snooze: snooze, Told: rec, Previous: previous}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return claim, nil
-}
-
-// ReleaseEndedSnoozeClaim puts back what a won claim changed: the snooze, and
-// the told record it replaced (or none). Each part is put back only if it is
-// still as the claim left it, so a later snooze or claim stays.
-func (s *Store) ReleaseEndedSnoozeClaim(c *EndedSnoozeClaim) error {
-	return s.Transaction(func(tx *Tx) error {
-		if _, err := tx.tx.Exec(`
-			UPDATE attention_item_states SET state = ?, snoozed_until = ?, updated_at = ?
-			WHERE item_key = ? AND state = ? AND snoozed_until IS NULL`,
-			AttentionStateSnoozed, c.Snooze.Until.UTC(), time.Now().UTC(), c.Snooze.ItemKey, AttentionStateNew); err != nil {
-			return fmt.Errorf("release ended snooze: restore snooze: %w", err)
-		}
-		mine := []any{c.Told.ProjectKey, c.Told.AgentName, c.Told.MessageID, c.Told.ToldBy, toldAtText(c.Told.ToldAt)}
-		var err error
-		if p := c.Previous; p != nil {
-			_, err = tx.tx.Exec(`
-				UPDATE told_records SET told_by = ?, told_at = ?
-				WHERE project_key = ? AND agent_name = ? AND message_id = ? AND told_by = ? AND told_at = ?`,
-				append([]any{p.ToldBy, toldAtText(p.ToldAt)}, mine...)...)
-		} else {
-			_, err = tx.tx.Exec(`
-				DELETE FROM told_records
-				WHERE project_key = ? AND agent_name = ? AND message_id = ? AND told_by = ? AND told_at = ?`, mine...)
-		}
-		if err != nil {
-			return fmt.Errorf("release ended snooze: restore told record: %w", err)
-		}
-		return nil
-	})
-}
-
-// GCExpiredToldRecords deletes told records past retention and returns how many.
-func (s *Store) GCExpiredToldRecords() (int64, error) {
-	cutoff := time.Now().UTC().Add(-ToldRecordRetention).Format(time.RFC3339)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	result, err := s.db.Exec(`DELETE FROM told_records WHERE told_at < ?`, cutoff)
-	return rowsAffected(result, err, "gc expired told records")
+	return records, rows.Err()
 }
 
 // =============================================================================
