@@ -20,6 +20,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/claudeconfig"
+	"github.com/Dicklesworthstone/ntm/internal/resilience"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"pgregory.net/rapid"
 )
@@ -332,7 +333,7 @@ func TestClosure_IdleAgentNudgedOnce(t *testing.T) {
 		t.Fatalf("typed = %q", got)
 	}
 	// Loop 8: Agent Mail holds the claims, made as ntm_idle_nudge for the
-	// session's project, and nothing was fetched without untold_only.
+	// session's project, and nothing was fetched without announceable_only.
 	for _, id := range []int{71, 72} {
 		if n, ok := mail.notice(agent, id); !ok || n.ToldBy != agentmail.ToldByNtmIdleNudge {
 			t.Fatalf("claim on %d = %+v, %v; want ntm_idle_nudge", id, n, ok)
@@ -344,8 +345,8 @@ func TestClosure_IdleAgentNudgedOnce(t *testing.T) {
 		}
 	}
 	for _, fetch := range mail.callsFor("fetch_inbox") {
-		if !fetch.UntoldOnly {
-			t.Fatalf("fetch_inbox without untold_only: %+v", fetch)
+		if !fetch.AnnounceableOnly {
+			t.Fatalf("fetch_inbox without announceable_only: %+v", fetch)
 		}
 	}
 	// A real agent shows its idle screen again after a reminder, so only the
@@ -1051,7 +1052,7 @@ func (f *fakeNudge) claimOf(agent string, id int) (fakeNotice, bool) {
 }
 
 // untold is the agent's mail that no claim covers, as fetch_inbox
-// untold_only lists it.
+// announceable_only lists it when no snooze or age cutoff is involved.
 func (f *fakeNudge) untold(agent string) []agentmail.InboxMessage {
 	var msgs []agentmail.InboxMessage
 	for _, msg := range f.unread[agent] {
@@ -1269,7 +1270,7 @@ func TestIdleNudgePoll_BusyIdleProperty(t *testing.T) {
 }
 
 // Loop 8, Behavior 15: the nudge learns there is mail from fetch_inbox
-// untold_only, checks the pane, then claims through one turn-end check as
+// announceable_only, checks the pane, then claims through one turn-end check as
 // ntm_idle_nudge, records a feed event per told message with Agent Mail's
 // sender and subject, and types Agent Mail's reminder text. Agent Mail claims
 // what it can announce when the check runs, so mail that arrives after the
@@ -1701,5 +1702,82 @@ func TestClosure_CodexHookNotRunStillNudged(t *testing.T) {
 	typed := agents.waitTyped(t, pid, "from RedStone: hook can't run", 20*time.Second)
 	if strings.Count(typed, "hook can't run") != 1 {
 		t.Fatalf("typed = %q", typed)
+	}
+}
+
+// fakeMailNudger is the nudge with production's Agent Mail wiring pointed at
+// the fake, one idle Claude pane for agent, and Send recording what it types.
+// paneChecks counts the pane checks, which run only when Fetch found mail.
+func fakeMailNudger(t *testing.T, mail *fakeAgentMail, agent string) (nudger *idleNudger, sent *[]string, paneChecks *int) {
+	t.Helper()
+	useInProcessAgentMail(t, mail.url(), "")
+	project := filepath.Join(t.TempDir(), "project")
+	deps := productionIdleNudgeDeps("fakenudge", &resilience.SpawnManifest{Session: "fakenudge", ProjectDir: project})
+	target := nudgeTarget{PaneID: "%1", AgentType: tmux.AgentClaude, Agent: agent}
+	deps.Targets = func(context.Context) ([]nudgeTarget, error) { return []nudgeTarget{target}, nil }
+	sent, paneChecks = new([]string), new(int)
+	deps.PaneState = func(context.Context, nudgeTarget) (paneNudgeState, error) {
+		*paneChecks++
+		return paneNudgeState{Live: true, Idle: true}, nil
+	}
+	deps.Record = func(string, agentmail.InboxMessage) {}
+	deps.Send = func(_ nudgeTarget, text string) error {
+		*sent = append(*sent, text)
+		return nil
+	}
+	return newIdleNudger(deps), sent, paneChecks
+}
+
+// Loop 8, Behavior 24: a message told before, whose snooze has ended, is
+// what Agent Mail would announce now, so the nudge's fetch_inbox
+// (announceable_only) finds it and the idle agent is nudged once; the return
+// is then told, and later polls find nothing and check no pane.
+func TestIdleNudge_SnoozeReturnNudgedOnce(t *testing.T) {
+	mail := newFakeAgentMail(t)
+	mail.addMessage("BlueLake", agentmail.InboxMessage{ID: 95, From: "RedStone", Subject: "come back"})
+	mail.mu.Lock()
+	mail.noticeFor("BlueLake", 95, func(n *fakeNotice) {
+		n.ToldBy, n.ToldAt = "turn_end_hook", time.Now().UTC().Add(-time.Hour)
+	})
+	mail.mu.Unlock()
+	mail.snoozeEnded("BlueLake", 95, time.Now().UTC().Add(-time.Second))
+
+	nudger, sent, paneChecks := fakeMailNudger(t, mail, "BlueLake")
+	nudger.poll(context.Background())
+	if len(*sent) != 1 || !strings.Contains((*sent)[0], "[#95] from RedStone: come back") {
+		t.Fatalf("sent = %q, want one reminder returning message 95", *sent)
+	}
+	n, _ := mail.notice("BlueLake", 95)
+	if n.ToldBy != agentmail.ToldByNtmIdleNudge || n.ReturnedAt.IsZero() {
+		t.Fatalf("notice after the nudge = %+v, want the return told by ntm_idle_nudge", n)
+	}
+
+	checks := *paneChecks
+	nudger.poll(context.Background())
+	if len(*sent) != 1 {
+		t.Fatalf("a later poll typed again: %q", *sent)
+	}
+	if *paneChecks != checks {
+		t.Fatalf("a later poll checked the pane with nothing to announce (%d checks, was %d)", *paneChecks, checks)
+	}
+}
+
+// Loop 8, Behavior 24: untold mail older than Agent Mail's age cutoff is
+// never announced, so fetch_inbox (announceable_only) doesn't list it and the
+// nudge checks no pane and asks no turn-end check for it, on every poll.
+func TestIdleNudge_OldMailNotRechecked(t *testing.T) {
+	mail := newFakeAgentMail(t)
+	mail.addMessage("BlueLake", agentmail.InboxMessage{ID: 96, From: "RedStone", Subject: "ancient",
+		CreatedTS: agentmail.FlexTime{Time: time.Now().UTC().Add(-8 * 24 * time.Hour)}})
+
+	nudger, sent, paneChecks := fakeMailNudger(t, mail, "BlueLake")
+	for range 3 {
+		nudger.poll(context.Background())
+	}
+	if len(*sent) != 0 || *paneChecks != 0 || len(mail.allTurnEnds()) != 0 {
+		t.Fatalf("old mail: sent %q, pane checks %d, turn-end checks %d; want none", *sent, *paneChecks, len(mail.allTurnEnds()))
+	}
+	if fetches := mail.callsFor("fetch_inbox"); len(fetches) != 3 {
+		t.Fatalf("fetch_inbox calls = %d, want 3 (one per poll)", len(fetches))
 	}
 }

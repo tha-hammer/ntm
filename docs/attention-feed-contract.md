@@ -984,7 +984,7 @@ The feed logs these contract-relevant conditions with `log/slog`:
 
 ## 16. Addressed Mail Events
 
-An addressed mail event is a `mail` event that names the agent it is for. ntm writes one when it learns of an unread Agent Mail message for an agent. This happens in the Agent Mail Stop hook (`ntm agent-hook stop`), the dashboard, the idle nudge, and `ntm mail` snooze handling.
+An addressed mail event is a `mail` event that names the agent it is for. ntm writes one when it learns of an unread Agent Mail message for an agent. This happens in the Agent Mail Stop hook (`ntm agent-hook stop`), the dashboard, and the idle nudge. (`ntm mail snooze` saves the snooze in Agent Mail and writes no event.)
 
 - `mail.received`: `interesting`, `info`. Summary `New mail from <sender>: <subject>`.
 - `mail.ack_required`: `action_required`, `warning`, when the message asks for an acknowledgment.

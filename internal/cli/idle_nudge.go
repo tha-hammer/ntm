@@ -55,8 +55,9 @@ type paneNudgeState struct {
 type idleNudgeDeps struct {
 	ProjectKey string
 	Targets    func(ctx context.Context) ([]nudgeTarget, error)
-	// Fetch lists the agent's messages no reminder has told it about yet
-	// (fetch_inbox untold_only). It claims nothing.
+	// Fetch lists the agent's messages Agent Mail's turn-end check would
+	// announce now (fetch_inbox announceable_only): untold mail inside the age
+	// cutoff and snoozes that have ended. It claims nothing.
 	Fetch     func(ctx context.Context, agent string) ([]agentmail.InboxMessage, error)
 	PaneState func(ctx context.Context, target nudgeTarget) (paneNudgeState, error)
 	// TurnEnd asks Agent Mail's turn-end check for the agent's reminder, which
@@ -126,7 +127,7 @@ func (n *idleNudger) poll(ctx context.Context) {
 	}
 }
 
-// nudge types one reminder for target's untold mail. The order is the scope's:
+// nudge types one reminder for the mail Agent Mail would announce to target. The order is the scope's:
 // learn there is mail (claiming nothing), check the pane, claim through Agent
 // Mail's turn-end check, then send, so the busy and live checks are as fresh
 // as possible, nothing is claimed while a person types, and a claim another
@@ -287,10 +288,10 @@ func productionIdleNudgeDeps(session string, manifest *resilience.SpawnManifest)
 			ctx, cancel := context.WithTimeout(ctx, idleNudgeFetchTimeout)
 			defer cancel()
 			return newAgentMailClient(projectKey).FetchInbox(ctx, agentmail.FetchInboxOptions{
-				ProjectKey: projectKey,
-				AgentName:  agent,
-				Limit:      idleNudgeFetchLimit,
-				UntoldOnly: true,
+				ProjectKey:       projectKey,
+				AgentName:        agent,
+				Limit:            idleNudgeFetchLimit,
+				AnnounceableOnly: true,
 			})
 		},
 		PaneState: func(ctx context.Context, target nudgeTarget) (paneNudgeState, error) {

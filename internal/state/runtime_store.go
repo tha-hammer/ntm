@@ -2023,23 +2023,16 @@ func upsertAttentionItemStateExec(exec sqlExecer, item *AttentionItemState, now 
 // retention, so a longer snooze would end after its notice was gone.
 const SnoozeLimit = 7 * 24 * time.Hour
 
-// SnoozeReturnMargin is how long before its notice expires a snooze must end,
-// so the return is seen while the notice still exists (SnoozedMessages reads
-// only live notices).
-const SnoozeReturnMargin = time.Hour
-
 var (
 	// ErrSnoozeNotInFuture is returned for a snooze time at or before now.
 	ErrSnoozeNotInFuture = errors.New("snooze time must be in the future")
 	// ErrSnoozeTooLong is returned for a snooze time more than SnoozeLimit ahead.
 	ErrSnoozeTooLong = errors.New("snooze time can be at most 7 days ahead")
-	// ErrSnoozePastNotice is returned for a snooze that would end after its
-	// notice expires.
-	ErrSnoozePastNotice = errors.New("snooze would end after its notice expires")
 )
 
-// ValidateSnoozeUntil is the snooze time rule for every caller: the operator
-// API and an agent's ntm mail snooze.
+// ValidateSnoozeUntil is the snooze time rule for attention items snoozed
+// through the operator API. (Agent Mail messages are snoozed in Agent Mail,
+// which has its own rule.)
 func ValidateSnoozeUntil(until, now time.Time) error {
 	if !until.After(now) {
 		return ErrSnoozeNotInFuture
@@ -2064,149 +2057,8 @@ func SnoozeAttentionItem(item *AttentionItemState, until, now time.Time) error {
 	return nil
 }
 
-// ErrNoAddressedEvent means there is no mail notice for this project, agent
-// and message.
-var ErrNoAddressedEvent = errors.New("no mail notice for this agent and message")
-
-// SnoozeRequest is one agent's snooze of one Agent Mail message.
-type SnoozeRequest struct {
-	ProjectKey string
-	AgentName  string
-	MessageID  int64
-	Until      time.Time
-	Now        time.Time
-}
-
-// SnoozeAddressedMessage saves a snooze on the agent's own notice for a
-// message: its item state and an audit record, in one transaction. A rejected
-// time, or a message with no notice for this agent, writes nothing. It returns
-// the saved time.
-func (s *Store) SnoozeAddressedMessage(req SnoozeRequest) (time.Time, error) {
-	if err := ValidateSnoozeUntil(req.Until, req.Now); err != nil {
-		return time.Time{}, err
-	}
-	event, err := s.GetAddressedAttentionEvent(req.ProjectKey, req.AgentName, req.MessageID)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if event == nil {
-		return time.Time{}, ErrNoAddressedEvent
-	}
-	if event.ExpiresAt != nil {
-		if latest := event.ExpiresAt.Add(-SnoozeReturnMargin); req.Until.After(latest) {
-			return time.Time{}, fmt.Errorf("%w: message %d's notice expires at %s; snooze until %s at the latest",
-				ErrSnoozePastNotice, req.MessageID, event.ExpiresAt.UTC().Format(time.RFC3339), latest.UTC().Format(time.RFC3339))
-		}
-	}
-	itemKey := attentionItemKeyForEvent(event.DedupKey, event.Cursor)
-	prior, err := s.GetAttentionItemState(itemKey)
-	if err != nil {
-		return time.Time{}, err
-	}
-	item := AttentionItemState{ItemKey: itemKey, DedupKey: event.DedupKey}
-	if prior != nil {
-		item = *prior
-	}
-	previous, err := json.Marshal(item)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("snooze: encode previous state: %w", err)
-	}
-	if err := SnoozeAttentionItem(&item, req.Until, req.Now); err != nil {
-		return time.Time{}, err
-	}
-	next, err := json.Marshal(item)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("snooze: encode new state: %w", err)
-	}
-	agent := strings.TrimSpace(req.AgentName)
-	err = s.Transaction(func(tx *Tx) error {
-		if err := tx.UpsertAttentionItemState(&item); err != nil {
-			return err
-		}
-		_, err := tx.RecordAuditEvent(&AuditEvent{
-			Ts:              req.Now.UTC(),
-			ActorType:       "agent",
-			ActorID:         agent,
-			ActorOrigin:     "ntm mail snooze",
-			Category:        "attention",
-			EventType:       "snooze",
-			Severity:        event.Severity,
-			EntityType:      "attention_item",
-			EntityID:        itemKey,
-			PreviousState:   string(previous),
-			NewState:        string(next),
-			ChangeSummary:   fmt.Sprintf("snooze attention item %s until %s", itemKey, item.SnoozedUntil.Format(time.RFC3339)),
-			DisclosureState: "visible",
-			RetentionClass:  RetentionClassStandard,
-		})
-		return err
-	})
-	if err != nil {
-		return time.Time{}, fmt.Errorf("save snooze: %w", err)
-	}
-	return *item.SnoozedUntil, nil
-}
-
-// SnoozedMessage is one snoozed Agent Mail message on an agent's notice.
-type SnoozedMessage struct {
-	Cursor    int64
-	ItemKey   string
-	MessageID int64
-	From      string
-	Subject   string
-	Until     time.Time
-}
-
-// SnoozedMessages lists an agent's snoozed messages in a project, split at
-// now into active snoozes and ended ones, in cursor order. Matching follows
-// GetAddressedAttentionEvent: the agent without case, and only notices that
-// haven't expired. The join key is attentionItemKeyForEvent's.
-func (s *Store) SnoozedMessages(project, agent string, now time.Time) (active, ended []SnoozedMessage, err error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	rows, err := s.db.Query(`
-		SELECT e.cursor, s.item_key, e.message_id, COALESCE(e.details, ''), s.snoozed_until
-		FROM attention_events e
-		JOIN attention_item_states s ON s.item_key = CASE
-			WHEN TRIM(COALESCE(e.dedup_key, '')) != '' THEN 'dedup:' || TRIM(e.dedup_key)
-			ELSE 'cursor:' || e.cursor END
-		WHERE e.recipient_project = ?
-		  AND e.recipient_agent = ? COLLATE NOCASE
-		  AND e.message_id IS NOT NULL
-		  AND (e.expires_at IS NULL OR e.expires_at >= datetime('now'))
-		  AND s.state = ?
-		  AND s.snoozed_until IS NOT NULL
-		ORDER BY e.cursor ASC`, project, strings.TrimSpace(agent), AttentionStateSnoozed)
-	if err != nil {
-		return nil, nil, fmt.Errorf("snoozed messages: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			m       SnoozedMessage
-			details string
-			until   sql.NullTime
-		)
-		if err := rows.Scan(&m.Cursor, &m.ItemKey, &m.MessageID, &details, &until); err != nil {
-			return nil, nil, fmt.Errorf("snoozed messages: %w", err)
-		}
-		var fields struct {
-			From    string `json:"from"`
-			Subject string `json:"subject"`
-		}
-		_ = json.Unmarshal([]byte(details), &fields) // a notice without details still counts
-		m.From, m.Subject, m.Until = fields.From, fields.Subject, until.Time.UTC()
-		if m.Until.After(now) {
-			active = append(active, m)
-		} else {
-			ended = append(ended, m)
-		}
-	}
-	return active, ended, rows.Err()
-}
-
-// MailSnooze is one agent's active snooze of one Agent Mail message.
+// MailSnooze is one agent's active snooze of one Agent Mail message, as ntm
+// kept it on attention items before Agent Mail kept snoozes.
 type MailSnooze struct {
 	ProjectKey string
 	AgentName  string
@@ -2216,8 +2068,8 @@ type MailSnooze struct {
 
 // ActiveMailSnoozes lists every agent's snoozes that end after now, in every
 // project, in project, agent and message order, for the one-time import into
-// Agent Mail. It matches notices as SnoozedMessages does: mail notices that
-// haven't expired, joined to their item by attentionItemKeyForEvent's key.
+// Agent Mail: mail notices that haven't expired, joined to their snoozed item
+// by attentionItemKeyForEvent's key.
 func (s *Store) ActiveMailSnoozes(now time.Time) ([]MailSnooze, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

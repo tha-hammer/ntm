@@ -1330,27 +1330,31 @@ func TestFetchInbox_WithAllOptions(t *testing.T) {
 	if receivedArgs["since_ts"] == nil {
 		t.Error("expected since_ts to be set")
 	}
-	if _, set := receivedArgs["untold_only"]; set {
-		t.Errorf("untold_only = %v, want it left out when not asked for", receivedArgs["untold_only"])
+	if _, set := receivedArgs["announceable_only"]; set {
+		t.Errorf("announceable_only = %v, want it left out when not asked for", receivedArgs["announceable_only"])
 	}
 }
 
-// Loop 8, Behavior 15: UntoldOnly asks fetch_inbox for only the messages no
-// reminder has told the agent about yet.
-func TestFetchInbox_UntoldOnly(t *testing.T) {
+// Loop 8, Behavior 24: AnnounceableOnly asks fetch_inbox for only the
+// messages the turn-end check would announce now (untold and not snoozed
+// inside the age cutoff, or returning from an ended snooze), and decodes each
+// message's snoozed_until.
+func TestFetchInbox_AnnounceableOnly(t *testing.T) {
 	t.Parallel()
 
 	var receivedArgs map[string]interface{}
 	server := httptest.NewServer(mockMCPHandler(t, map[string]func(args map[string]interface{}) (interface{}, *JSONRPCError){
 		"fetch_inbox": func(args map[string]interface{}) (interface{}, *JSONRPCError) {
 			receivedArgs = args
-			return map[string]interface{}{"result": []InboxMessage{{ID: 3, Subject: "new", From: "RedStone"}}}, nil
+			return map[string]interface{}{"result": []map[string]any{
+				{"id": 3, "subject": "new", "from": "RedStone", "snoozed_until": "2030-01-02T03:04:05+00:00"},
+			}}, nil
 		},
 	}))
 	defer server.Close()
 
 	msgs, err := NewClient(WithBaseURL(server.URL+"/")).FetchInbox(context.Background(), FetchInboxOptions{
-		ProjectKey: "/test", AgentName: "BlueLake", UntoldOnly: true,
+		ProjectKey: "/test", AgentName: "BlueLake", AnnounceableOnly: true,
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1358,8 +1362,14 @@ func TestFetchInbox_UntoldOnly(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].ID != 3 {
 		t.Fatalf("msgs = %+v, want message 3", msgs)
 	}
-	if receivedArgs["untold_only"] != true {
-		t.Fatalf("untold_only = %v, want true", receivedArgs["untold_only"])
+	if msgs[0].SnoozedUntil == nil || !msgs[0].SnoozedUntil.Equal(time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Fatalf("snoozed_until = %v, want 2030-01-02T03:04:05Z", msgs[0].SnoozedUntil)
+	}
+	if receivedArgs["announceable_only"] != true {
+		t.Fatalf("announceable_only = %v, want true", receivedArgs["announceable_only"])
+	}
+	if _, set := receivedArgs["untold_only"]; set {
+		t.Fatalf("untold_only = %v, want it never sent", receivedArgs["untold_only"])
 	}
 }
 
@@ -1860,5 +1870,88 @@ func TestTurnEndCheckAndReleaseNotices_Errors(t *testing.T) {
 				t.Fatalf("deadline: error = %v, want ErrTimeout", err)
 			}
 		})
+	}
+}
+
+// snoozeToolServer answers snooze_message the way Agent Mail's MCP endpoint
+// does: an MCP tool result envelope holding the saved time, or, when
+// errText is set, an isError envelope with Agent Mail's error text. It
+// records the arguments of every call.
+func snoozeToolServer(t *testing.T, errText string, calls *[]map[string]any) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JSONRPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		params, _ := req.Params.(map[string]any)
+		if name, _ := params["name"].(string); name != "snooze_message" {
+			t.Errorf("tool = %q, want snooze_message", name)
+		}
+		args, _ := params["arguments"].(map[string]any)
+		*calls = append(*calls, args)
+		result := map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": errText}}}
+		if errText == "" {
+			saved := map[string]any{"message_id": args["message_id"], "snoozed_until": "2030-01-02T03:04:05+00:00"}
+			text, _ := json.Marshal(saved)
+			result = map[string]any{"isError": false, "structuredContent": saved, "content": []map[string]any{{"type": "text", "text": string(text)}}}
+		}
+		raw, _ := json.Marshal(result)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: raw})
+	}))
+}
+
+// Loop 8, Behavior 19: SnoozeMessage calls snooze_message with the project,
+// agent, message id, the time as RFC3339 UTC and the agent's registration
+// token, and returns the time Agent Mail saved.
+func TestSnoozeMessage_SavesThroughTool(t *testing.T) {
+	t.Parallel()
+	var calls []map[string]any
+	server := snoozeToolServer(t, "", &calls)
+	defer server.Close()
+	c := NewClient(WithBaseURL(server.URL + "/"))
+	c.SetRegistrationToken("/proj", "BlueLake", "tok-blue")
+
+	until := time.Date(2030, 1, 2, 3, 4, 5, 0, time.FixedZone("EST", -5*3600))
+	saved, err := c.SnoozeMessage(context.Background(), "/proj", "BlueLake", 42, until)
+	if err != nil {
+		t.Fatalf("SnoozeMessage: %v", err)
+	}
+	if want := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC); !saved.Equal(want) {
+		t.Fatalf("saved = %v, want Agent Mail's time %v", saved, want)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(calls))
+	}
+	args := calls[0]
+	if args["project_key"] != "/proj" || args["agent_name"] != "BlueLake" || args["message_id"] != float64(42) ||
+		args["until"] != "2030-01-02T08:04:05Z" || args["registration_token"] != "tok-blue" {
+		t.Fatalf("snooze_message args = %v", args)
+	}
+}
+
+// Loop 8, Behaviors 19, 21 and 22: an Agent Mail tool error comes back as an
+// APIError for snooze_message whose text is Agent Mail's, as its MCP endpoint
+// sends it.
+func TestSnoozeMessage_ToolErrorKeepsAgentMailText(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"Error calling tool 'snooze_message': until must be a future ISO-8601 time",
+		"Error calling tool 'snooze_message': message 42 is not addressed to BlueLake",
+		"INVALID_ARGUMENT: until must be a future ISO-8601 time",
+	} {
+		var calls []map[string]any
+		server := snoozeToolServer(t, text, &calls)
+		_, err := NewClient(WithBaseURL(server.URL+"/")).SnoozeMessage(context.Background(), "/proj", "BlueLake", 42, time.Now().Add(time.Hour))
+		server.Close()
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.Operation != "snooze_message" {
+			t.Fatalf("error = %#v, want an APIError for snooze_message", err)
+		}
+		if !strings.Contains(err.Error(), text) {
+			t.Fatalf("error = %q, want it to hold Agent Mail's text %q", err, text)
+		}
 	}
 }

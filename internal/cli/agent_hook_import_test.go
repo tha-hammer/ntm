@@ -63,20 +63,30 @@ func toldRecordsTableExists(t *testing.T, path string) bool {
 	return tables > 0
 }
 
-// seedMailSnooze saves a mail notice for a message and an agent's snooze of it,
-// as ntm mail snooze does.
+// seedMailSnooze saves a mail notice for a message and an agent's snooze of it
+// on the notice's attention item, as ntm mail snooze did before Agent Mail
+// kept snoozes.
 func seedMailSnooze(t *testing.T, store *state.Store, project, agent string, messageID int64, until, now time.Time) {
 	t.Helper()
 	id := messageID
-	if _, _, err := store.AppendAddressedAttentionEvent(&state.StoredAttentionEvent{
+	cursor, _, err := store.AppendAddressedAttentionEvent(&state.StoredAttentionEvent{
 		Ts: now, Category: "mail", EventType: "mail.received", Source: "agent_mail",
 		Actionability: "interesting", Severity: "info", Summary: "mail for " + agent,
 		RecipientProject: project, RecipientAgent: agent, MessageID: &id,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("append mail notice %s #%d: %v", agent, messageID, err)
 	}
-	if _, err := store.SnoozeAddressedMessage(state.SnoozeRequest{ProjectKey: project, AgentName: agent, MessageID: messageID, Until: until, Now: now}); err != nil {
+	itemKey, err := store.ResolveAttentionItemKey(cursor)
+	if err != nil {
+		t.Fatalf("item key for %s #%d: %v", agent, messageID, err)
+	}
+	item := state.AttentionItemState{ItemKey: itemKey}
+	if err := state.SnoozeAttentionItem(&item, until, now); err != nil {
 		t.Fatalf("snooze %s #%d: %v", agent, messageID, err)
+	}
+	if err := store.UpsertAttentionItemState(&item); err != nil {
+		t.Fatalf("save snooze %s #%d: %v", agent, messageID, err)
 	}
 }
 

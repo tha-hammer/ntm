@@ -257,8 +257,9 @@ without a dashboard or `ntm serve` running:
   told about each message once. Events are kept for 7 days in `state.db`, and any NTM
   process can read them: `ntm --robot-events --events-recipient=<agent>`.
 
-An agent can put a message off until later. It's left out of reminders until then, and
-included once after:
+An agent can put a message off until later. Agent Mail saves the snooze, so every
+reminder (ntm's and Agent Mail's own Stop hook, and the idle reminder) leaves the message
+out until then, and includes it once after:
 
 ```bash
 ntm mail snooze 42 --until 30m

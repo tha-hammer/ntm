@@ -55,11 +55,20 @@ type fakeReleaseCall struct {
 	Request agentmail.ReleaseNoticesRequest
 }
 
-// fakeNotice is the claim the fake's turn-end check made on one message.
+// fakeNotice is the fake's notice on one message for one agent, as Agent
+// Mail's message_notices row: the turn-end check's claim (ToldBy, ToldAt; a
+// zero ToldAt is untold), the snooze snooze_message saved, and when a
+// snooze's return was claimed (ReturnedAt).
 type fakeNotice struct {
-	ToldBy string
-	ToldAt time.Time
+	ToldBy       string
+	ToldAt       time.Time
+	SnoozedUntil time.Time
+	ReturnedAt   time.Time
 }
+
+// fakeAgeCutoff is the fake's reminder age cutoff, Agent Mail's default:
+// untold mail older than this is never announced, unless a snooze returns it.
+const fakeAgeCutoff = 7 * 24 * time.Hour
 
 // fakeImportCall is one POST /reminders/import: its bearer header and records.
 type fakeImportCall struct {
@@ -70,13 +79,16 @@ type fakeImportCall struct {
 type fakeAgentMailCall struct {
 	Tool, Project, Agent, Token string
 	Limit                       int
-	UntoldOnly                  bool
+	AnnounceableOnly            bool
+	MessageID                   int    // snooze_message's message_id
+	Until                       string // snooze_message's until
 }
 
 // newFakeAgentMail answers health, ensure_project, register_agent and
-// create_agent_identity (issuing "tok-<name>"), and fetch_inbox, which needs the
-// issued token when there is one; with untold_only it leaves out messages the
-// turn-end check has claimed. Any other tool gets an empty object.
+// create_agent_identity (issuing "tok-<name>"), fetch_inbox, which needs the
+// issued token when there is one, and snooze_message (see serveSnooze). With
+// announceable_only, fetch_inbox keeps only what the turn-end check would
+// announce now (see announceable). Any other tool gets an empty object.
 // POST /reminders/import is recorded and answered (see failImports).
 // POST /reminders/turn-end and /reminders/release are recorded and answered
 // as Agent Mail does (see serveTurnEnd and serveRelease).
@@ -188,12 +200,87 @@ func (f *fakeAgentMail) allReleases() []fakeReleaseCall {
 	return append([]fakeReleaseCall(nil), f.releases...)
 }
 
-// notice returns the fake's claim on one message, if any.
+// notice returns the fake's notice on one message; ok is whether a turn-end
+// check has claimed it (told it).
 func (f *fakeAgentMail) notice(agent string, id int) (fakeNotice, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	n, ok := f.notices[agent][id]
-	return n, ok
+	n := f.notices[agent][id]
+	return n, !n.ToldAt.IsZero()
+}
+
+// snoozeEnded saves a snooze on one message that ended at until, as an
+// earlier snooze_message would have left it once its time passed (the tool
+// itself only takes a future time).
+func (f *fakeAgentMail) snoozeEnded(agent string, id int, until time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noticeFor(agent, id, func(n *fakeNotice) {
+		n.SnoozedUntil = until
+		n.ReturnedAt = time.Time{}
+	})
+}
+
+// noticeFor changes one notice in place, creating it if needed. f.mu must be
+// held.
+func (f *fakeAgentMail) noticeFor(agent string, id int, change func(*fakeNotice)) {
+	if f.notices[agent] == nil {
+		f.notices[agent] = map[int]fakeNotice{}
+	}
+	n := f.notices[agent][id]
+	change(&n)
+	f.notices[agent][id] = n
+}
+
+// announceable is Agent Mail's one reminder selection, for the fake: the
+// agent's unread messages that are untold, not actively snoozed and inside
+// fakeAgeCutoff, or whose snooze has ended and not yet returned. returning
+// says which of them are snooze returns. f.mu must be held.
+func (f *fakeAgentMail) announceable(agent string, now time.Time) (msgs []agentmail.InboxMessage, returning map[int]bool) {
+	returning = map[int]bool{}
+	for _, msg := range unreadMessages(f.inbox[agent]) {
+		n := f.notices[agent][msg.ID]
+		snoozed := !n.SnoozedUntil.IsZero()
+		untoldNow := n.ToldAt.IsZero() && !(snoozed && n.SnoozedUntil.After(now))
+		young := msg.CreatedTS.IsZero() || !msg.CreatedTS.Before(now.Add(-fakeAgeCutoff))
+		returns := snoozed && !n.SnoozedUntil.After(now) && n.ReturnedAt.IsZero()
+		if (untoldNow && young) || returns {
+			msgs = append(msgs, msg)
+			returning[msg.ID] = returns
+		}
+	}
+	return msgs, returning
+}
+
+// snoozeToolError is the tool error answer Agent Mail's MCP endpoint sends
+// for a snooze_message ToolExecutionError: only its message, prefixed.
+func snoozeToolError(message string) map[string]any {
+	return map[string]any{
+		"isError": true,
+		"content": []map[string]any{{"type": "text", "text": "Error calling tool 'snooze_message': " + message}},
+	}
+}
+
+// serveSnooze answers snooze_message as Agent Mail does: a message not
+// addressed to the agent is "not addressed", a time that isn't a future
+// ISO-8601 time is refused, and either changes nothing; otherwise the snooze
+// is saved (re-arming its return) and the saved time answered. f.mu must be
+// held.
+func (f *fakeAgentMail) serveSnooze(call fakeAgentMailCall) any {
+	addressed := slices.ContainsFunc(f.inbox[call.Agent], func(msg agentmail.InboxMessage) bool { return msg.ID == call.MessageID })
+	if !addressed {
+		return snoozeToolError(fmt.Sprintf("message %d is not addressed to %s", call.MessageID, call.Agent))
+	}
+	until, err := time.Parse(time.RFC3339, call.Until)
+	if err != nil || !until.After(time.Now()) {
+		return snoozeToolError("until must be a future ISO-8601 time")
+	}
+	until = until.UTC()
+	f.noticeFor(call.Agent, call.MessageID, func(n *fakeNotice) {
+		n.SnoozedUntil = until
+		n.ReturnedAt = time.Time{}
+	})
+	return map[string]any{"message_id": call.MessageID, "snoozed_until": until.Format(time.RFC3339)}
 }
 
 // fakeReminder is the reminder text the fake's turn-end check answers with
@@ -209,10 +296,11 @@ func fakeReminder(agent, project string, msgs []agentmail.InboxMessage) string {
 }
 
 // serveTurnEnd records one POST /reminders/turn-end and answers it as Agent
-// Mail does: the agent is the fallback name (no name is "no_agent"); its
-// unread messages that have no claim are claimed with the request's told_by
-// and announced once ("reminder", with their ids, sender and subject, and the
-// claim time), and with none left the answer is "nothing_new".
+// Mail does: the agent is the fallback name (no name is "no_agent"); what
+// announceable selects is claimed with the request's told_by (a snooze return
+// also marks the return told) and announced once ("reminder", with their ids,
+// sender and subject, and the claim time), and with none left the answer is
+// "nothing_new".
 func (f *fakeAgentMail) serveTurnEnd(w http.ResponseWriter, r *http.Request) {
 	var req agentmail.TurnEndCheckRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -231,19 +319,17 @@ func (f *fakeAgentMail) serveTurnEnd(w http.ResponseWriter, r *http.Request) {
 		answer["notice"] = "no agent name"
 	default:
 		answer["agent_name"] = agent
-		if f.notices[agent] == nil {
-			f.notices[agent] = map[int]fakeNotice{}
-		}
 		toldAt := time.Now().UTC()
-		var won []agentmail.InboxMessage
+		won, returning := f.announceable(agent, toldAt)
 		ids := []int64{}
 		messages := []agentmail.TurnEndMessage{}
-		for _, msg := range unreadMessages(f.inbox[agent]) {
-			if _, told := f.notices[agent][msg.ID]; told {
-				continue
-			}
-			f.notices[agent][msg.ID] = fakeNotice{ToldBy: req.ToldBy, ToldAt: toldAt}
-			won = append(won, msg)
+		for _, msg := range won {
+			f.noticeFor(agent, msg.ID, func(n *fakeNotice) {
+				n.ToldBy, n.ToldAt = req.ToldBy, toldAt
+				if returning[msg.ID] {
+					n.ReturnedAt = toldAt
+				}
+			})
 			ids = append(ids, int64(msg.ID))
 			messages = append(messages, agentmail.TurnEndMessage{ID: int64(msg.ID), Sender: msg.From, Subject: msg.Subject})
 		}
@@ -263,7 +349,9 @@ func (f *fakeAgentMail) serveTurnEnd(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveRelease records one POST /reminders/release and undoes the claims that
-// match the agent, told_by and told_at, as Agent Mail does.
+// match the agent, told_by and told_at, as Agent Mail does: the notice is
+// untold again, keeps its snooze, and a released snooze-return claim returns
+// once more.
 func (f *fakeAgentMail) serveRelease(w http.ResponseWriter, r *http.Request) {
 	var req agentmail.ReleaseNoticesRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -275,10 +363,16 @@ func (f *fakeAgentMail) serveRelease(w http.ResponseWriter, r *http.Request) {
 	released := 0
 	for _, id := range req.MessageIDs {
 		n, ok := f.notices[req.AgentName][int(id)]
-		if ok && n.ToldBy == req.ToldBy && n.ToldAt.Equal(req.ToldAt) {
-			delete(f.notices[req.AgentName], int(id))
-			released++
+		if !ok || n.ToldAt.IsZero() || n.ToldBy != req.ToldBy || !n.ToldAt.Equal(req.ToldAt) {
+			continue
 		}
+		f.noticeFor(req.AgentName, int(id), func(n *fakeNotice) {
+			if n.ReturnedAt.Equal(n.ToldAt) {
+				n.ReturnedAt = time.Time{}
+			}
+			n.ToldBy, n.ToldAt = "", time.Time{}
+		})
+		released++
 	}
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -320,7 +414,9 @@ func (f *fakeAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 		Token:   toString(args["registration_token"]),
 		Limit:   toInt(args["limit"]),
 	}
-	call.UntoldOnly, _ = args["untold_only"].(bool)
+	call.AnnounceableOnly, _ = args["announceable_only"].(bool)
+	call.MessageID = toInt(args["message_id"])
+	call.Until = toString(args["until"])
 	if call.Agent == "" {
 		call.Agent = toString(args["name"])
 	}
@@ -348,14 +444,24 @@ func (f *fakeAgentMail) serve(w http.ResponseWriter, r *http.Request) {
 			rpcErr = &agentmail.JSONRPCError{Code: -32000, Message: "registration_token does not match agent " + call.Agent}
 			break
 		}
+		listed := f.inbox[call.Agent]
+		if call.AnnounceableOnly {
+			listed, _ = f.announceable(call.Agent, time.Now())
+		}
+		untoldOnly, _ := args["untold_only"].(bool) // Agent Mail's older filter: no told_at
 		messages := []agentmail.InboxMessage{}
-		for _, msg := range f.inbox[call.Agent] {
-			if _, told := f.notices[call.Agent][msg.ID]; call.UntoldOnly && told {
+		for _, msg := range listed {
+			if untoldOnly && !f.notices[call.Agent][msg.ID].ToldAt.IsZero() {
 				continue
+			}
+			if until := f.notices[call.Agent][msg.ID].SnoozedUntil; !until.IsZero() {
+				msg.SnoozedUntil = &agentmail.FlexTime{Time: until}
 			}
 			messages = append(messages, msg)
 		}
 		result = map[string]interface{}{"result": messages}
+	case "snooze_message":
+		result = f.serveSnooze(call)
 	default:
 		result = map[string]interface{}{}
 	}

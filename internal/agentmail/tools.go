@@ -249,8 +249,8 @@ func (c *Client) FetchInbox(ctx context.Context, opts FetchInboxOptions) ([]Inbo
 	if opts.IncludeBodies {
 		args["include_bodies"] = true
 	}
-	if opts.UntoldOnly {
-		args["untold_only"] = true
+	if opts.AnnounceableOnly {
+		args["announceable_only"] = true
 	}
 
 	c.attachRegistrationToken(args)
@@ -1082,6 +1082,35 @@ func (c *Client) ReleaseNotices(ctx context.Context, req ReleaseNoticesRequest) 
 		return nil, err
 	}
 	return &result, nil
+}
+
+// SnoozeMessage defers one of the agent's messages until a time, through
+// Agent Mail's snooze_message tool, and returns the time Agent Mail saved.
+// Agent Mail's reminders skip the message until then and announce it once
+// after. Agent Mail's own error text (a past time, a message not addressed to
+// the agent) comes back inside the APIError.
+func (c *Client) SnoozeMessage(ctx context.Context, projectKey, agentName string, messageID int64, until time.Time) (time.Time, error) {
+	args := map[string]interface{}{
+		"project_key": projectKey,
+		"agent_name":  agentName,
+		"message_id":  messageID,
+		"until":       until.UTC().Format(time.RFC3339),
+	}
+	c.attachRegistrationToken(args)
+	result, err := c.callTool(ctx, "snooze_message", args)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var saved struct {
+		SnoozedUntil time.Time `json:"snoozed_until"`
+	}
+	if err := json.Unmarshal(result, &saved); err != nil {
+		return time.Time{}, NewAPIError("snooze_message", 0, err)
+	}
+	if saved.SnoozedUntil.IsZero() {
+		return time.Time{}, NewAPIError("snooze_message", 0, fmt.Errorf("no snoozed_until in the answer"))
+	}
+	return saved.SnoozedUntil.UTC(), nil
 }
 
 // ListProjectAgents lists all agents registered in a project.

@@ -560,12 +560,19 @@ func TestClosure_BothStopHooksTellOnceAgentMailLive(t *testing.T) {
 // nudger) reaches Agent Mail and keeps its state in temporary folders.
 func useInProcessLiveAgentMail(t *testing.T, m *liveAgentMail) {
 	t.Helper()
+	useInProcessAgentMail(t, m.MCPURL, m.Token)
+}
+
+// useInProcessAgentMail points this test process at the Agent Mail MCP url
+// (with a bearer token, if any), with its own config, data and home folders.
+func useInProcessAgentMail(t *testing.T, mcpURL, token string) {
+	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", filepath.Join(root, "home"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
-	t.Setenv("AGENT_MAIL_URL", m.MCPURL)
-	t.Setenv("AGENT_MAIL_TOKEN", m.Token)
+	t.Setenv("AGENT_MAIL_URL", mcpURL)
+	t.Setenv("AGENT_MAIL_TOKEN", token)
 
 	previousCfg := cfg
 	testCfg := config.Default()
@@ -660,5 +667,131 @@ func TestClosure_IdleNudgeClaimsAndReleasesAgentMailLive(t *testing.T) {
 	nudger.poll(context.Background())
 	if len(sent) != 1 {
 		t.Fatalf("a later poll typed again: %q", sent)
+	}
+}
+
+// inbox fetches agent's messages through ntm's own client, as the idle nudge
+// does, with announceable_only when asked.
+func (m *liveAgentMail) inbox(t *testing.T, project, agent string, announceableOnly bool) []agentmail.InboxMessage {
+	t.Helper()
+	msgs, err := m.client.FetchInbox(m.ctx(t), agentmail.FetchInboxOptions{
+		ProjectKey: project, AgentName: agent, Limit: 50, AnnounceableOnly: announceableOnly,
+	})
+	if err != nil {
+		t.Fatalf("fetch_inbox for %s (announceable_only %v): %v\n%s", agent, announceableOnly, err, m.logTail())
+	}
+	return msgs
+}
+
+// inboxMessage is message id in msgs, or nil.
+func inboxMessage(msgs []agentmail.InboxMessage, id int64) *agentmail.InboxMessage {
+	for i := range msgs {
+		if int64(msgs[i].ID) == id {
+			return &msgs[i]
+		}
+	}
+	return nil
+}
+
+// liveSnoozeLead is how far ahead the closure snoozes: long enough for the
+// "silent before" checks (two hooks, a refused snooze, two fetches) to finish
+// before it ends.
+const liveSnoozeLead = 5 * time.Second
+
+// Loop 8, Behaviors 21, 23 and 24: a message Agent Mail's am-hook told once is
+// snoozed through the ntm binary. Agent Mail shows the snooze in fetch_inbox;
+// a refused snooze (a past time) prints Agent Mail's reason, exits 1 and
+// changes nothing; both Stop hooks are silent and announceable_only (the idle
+// nudge's check) lists nothing until the time. After it, announceable_only
+// lists the message, the first hook to run announces it, and the other is
+// silent.
+func TestClosure_SnoozeHonoredByBothHooksAgentMailLive(t *testing.T) {
+	mail := startAgentMail(t)
+	env := newClosureEnv(t)
+	project := env.workDir
+	mail.ensureProject(t, project)
+	mail.registerAgent(t, project, "RedStone")
+	mail.registerAgent(t, project, "BlueLake")
+	subject := "snooze closure check"
+	messageID := mail.sendMessage(t, project, "RedStone", "BlueLake", subject)
+
+	env.useLiveAgentMail(mail)
+	env.set("AGENT_NAME", "BlueLake")
+	env.seedRegistry(t, "snoozelive", "BlueLake", mail.registrationToken(t, project, "BlueLake"))
+	stdinBytes, err := json.Marshal(map[string]any{"session_id": "s1", "cwd": project, "stop_hook_active": false})
+	if err != nil {
+		t.Fatalf("encode stop input: %v", err)
+	}
+	stdin := string(stdinBytes)
+	runNtm := func() string {
+		run := env.runHelper("execute", stdin, "agent-hook", "stop", "--project", project)
+		if run.err != nil {
+			t.Fatalf("ntm agent-hook stop: %v\nstdout: %s", run.err, run.stdout)
+		}
+		return run.stdout
+	}
+	runAgentMail := func() string { return env.runAgentMailHook(t, mail, project, "BlueLake", stdin) }
+
+	// Told once, by Agent Mail's own hook.
+	if !hookAnnounced(t, "am-hook stop", runAgentMail(), subject) {
+		t.Fatal("am-hook didn't tell the new message")
+	}
+
+	until := time.Now().UTC().Add(liveSnoozeLead).Truncate(time.Second)
+	run := env.snoozeAs("BlueLake", strconv.FormatInt(messageID, 10), "--until", until.Format(time.RFC3339), "--project", project)
+	if run.err != nil {
+		t.Fatalf("ntm mail snooze: code %d\nstdout: %s\nstderr: %s\n%s", run.code, run.stdout, run.stderr, mail.logTail())
+	}
+	if want := "Snoozed message " + strconv.FormatInt(messageID, 10) + " until " + until.Format(time.RFC3339); !strings.HasPrefix(run.stdout, want) {
+		t.Fatalf("snooze stdout = %q, want it to start %q", run.stdout, want)
+	}
+	shown := inboxMessage(mail.inbox(t, project, "BlueLake", false), messageID)
+	if shown == nil || shown.SnoozedUntil == nil || !shown.SnoozedUntil.Equal(until) {
+		t.Fatalf("fetch_inbox shows message %d as %+v, want snoozed_until %s", messageID, shown, until.Format(time.RFC3339))
+	}
+
+	// Behavior 21: Agent Mail refuses a past time, and the snooze stands.
+	refused := env.snoozeAs("BlueLake", strconv.FormatInt(messageID, 10), "--until", "2020-01-01T00:00:00Z", "--project", project)
+	if refused.code != 1 || !strings.Contains(refused.stderr, "until must be a future ISO-8601 time") {
+		t.Fatalf("past-time snooze: code %d, stderr %q; want exit 1 with Agent Mail's reason", refused.code, refused.stderr)
+	}
+	if again := inboxMessage(mail.inbox(t, project, "BlueLake", false), messageID); again == nil || again.SnoozedUntil == nil || !again.SnoozedUntil.Equal(until) {
+		t.Fatalf("after the refused snooze fetch_inbox shows %+v, want snoozed_until still %s", again, until.Format(time.RFC3339))
+	}
+
+	ntmBefore, amBefore := runNtm(), runAgentMail()
+	announceableBefore := mail.inbox(t, project, "BlueLake", true)
+	if time.Now().After(until) {
+		t.Fatalf("the checks before the snooze ended took past %s; raise liveSnoozeLead", until.Format(time.RFC3339))
+	}
+	if hookAnnounced(t, "ntm agent-hook stop", ntmBefore, subject) || hookAnnounced(t, "am-hook stop", amBefore, subject) {
+		t.Fatalf("a hook told the snoozed message before its time: ntm %q, am-hook %q", ntmBefore, amBefore)
+	}
+	if inboxMessage(announceableBefore, messageID) != nil {
+		t.Fatalf("announceable_only listed the snoozed message before its time: %+v", announceableBefore)
+	}
+
+	// Behavior 24: once the time passes, the nudge's check lists the return.
+	deadline := time.Now().Add(10 * time.Second)
+	for inboxMessage(mail.inbox(t, project, "BlueLake", true), messageID) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("announceable_only never listed message %d after its snooze ended at %s", messageID, until.Format(time.RFC3339))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	ntmAfter := runNtm()
+	amAfter := runAgentMail()
+	if !hookAnnounced(t, "ntm agent-hook stop", ntmAfter, subject) {
+		t.Fatalf("ntm's hook, first after the snooze ended, didn't announce it: %q", ntmAfter)
+	}
+	if hookAnnounced(t, "am-hook stop", amAfter, subject) {
+		t.Fatalf("am-hook announced the returned message again: %q", amAfter)
+	}
+	if got := mail.storedToldBy(t, messageID, "BlueLake"); got != agentmail.ToldByNtmStopHook {
+		t.Fatalf("stored told_by = %q, want ntm_stop_hook (the return was told by ntm's hook)", got)
+	}
+	if left := mail.inbox(t, project, "BlueLake", true); inboxMessage(left, messageID) != nil {
+		t.Fatalf("announceable_only still lists message %d after its return was told", messageID)
 	}
 }

@@ -135,6 +135,8 @@ type InboxMessage struct {
 	Kind        string    `json:"kind"`
 	BodyMD      string    `json:"body_md,omitempty"` // Only if include_bodies=true
 	ReadAt      *FlexTime `json:"read_at,omitempty"`
+	// SnoozedUntil is the end of the agent's snooze on the message, if any.
+	SnoozedUntil *FlexTime `json:"snoozed_until,omitempty"`
 }
 
 // ContactLink represents a contact relationship between agents.
@@ -312,9 +314,10 @@ type FetchInboxOptions struct {
 	SinceTS       *time.Time
 	Limit         int
 	IncludeBodies bool
-	// UntoldOnly lists only messages no reminder has told the agent about
-	// yet. It claims nothing.
-	UntoldOnly bool
+	// AnnounceableOnly lists only the messages Agent Mail's turn-end check
+	// would announce now: unread, and untold and not snoozed inside the age
+	// cutoff, or returning from an ended snooze. It claims nothing.
+	AnnounceableOnly bool
 }
 
 // FileReservationOptions contains options for reserving file paths.

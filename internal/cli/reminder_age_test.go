@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
-	"github.com/Dicklesworthstone/ntm/internal/state"
 )
 
 // Loop 8: ntm no longer drops mail by age itself; Agent Mail's turn-end check
@@ -89,65 +88,5 @@ func TestClosure_AgeCutoffFutureTimeTold(t *testing.T) {
 	}
 	if log := string(logData); strings.Contains(log, "level=WARN") || strings.Contains(log, "level=ERROR") {
 		t.Fatalf("hook log has a warning: %s", log)
-	}
-}
-
-// openStore opens and migrates the helpers' state.db, closed when the test
-// ends.
-func (e *closureEnv) openStore(t *testing.T) *state.Store {
-	t.Helper()
-	store, err := state.Open(e.stateDB())
-	if err != nil {
-		t.Fatalf("open state.db: %v", err)
-	}
-	t.Cleanup(func() { store.Close() })
-	if err := store.Migrate(); err != nil {
-		t.Fatalf("migrate state.db: %v", err)
-	}
-	return store
-}
-
-// seedNotice stores the mail notice an earlier hook left for agent, expiring
-// at expires (notices last 7 days), and returns its cursor.
-func (e *closureEnv) seedNotice(t *testing.T, project, agent string, id int64, from, subject string, expires time.Time) int64 {
-	t.Helper()
-	return seedMailNotice(t, e.openStore(t), project, agent, id, from, subject, expires.Add(-7*24*time.Hour), expires)
-}
-
-// Loop 10, Behavior 11 (Sprint 2 failure check): ntm mail snooze refuses a
-// time less than SnoozeReturnMargin before the notice expires, and changes
-// no snooze state. The latest allowed time is accepted. (Loop 8: told records
-// live in Agent Mail, which a refused snooze never calls.)
-func TestClosure_SnoozeMarginRefused(t *testing.T) {
-	mail := newFakeAgentMail(t)
-	env := newClosureEnv(t)
-	env.useAgentMail(mail)
-	env.clearIdentityEnv()
-	project := env.workDir
-	expires := time.Now().UTC().Add(2 * 24 * time.Hour).Truncate(time.Second)
-	cursor := env.seedNotice(t, project, "BlueLake", 920, "RedStone", "snooze me", expires)
-	latest := expires.Add(-state.SnoozeReturnMargin)
-
-	run := env.snoozeAs("BlueLake", "920", "--until", latest.Add(time.Minute).Format(time.RFC3339), "--project", project)
-	want := "snooze would end after its notice expires: message 920's notice expires at " + expires.Format(time.RFC3339) +
-		"; snooze until " + latest.Format(time.RFC3339) + " at the latest"
-	if run.err == nil || !strings.Contains(run.stdout+run.stderr, want) {
-		t.Fatalf("code %d, output %q; want an error with %q", run.code, run.stdout+run.stderr, want)
-	}
-	if item, err := env.openStore(t).GetAttentionItemStateByCursor(cursor); err != nil || item != nil {
-		t.Fatalf("a refused snooze wrote state: %+v, %v", item, err)
-	}
-	if calls := mail.allCalls(); len(calls) != 0 {
-		t.Fatalf("a refused snooze called Agent Mail: %+v", calls)
-	}
-
-	if run := env.snoozeAs("BlueLake", "920", "--until", latest.Format(time.RFC3339), "--project", project); run.err != nil {
-		t.Fatalf("at the latest allowed time: code %d, output %q", run.code, run.stdout+run.stderr)
-	}
-	if active, _ := env.snoozes(t, project, "BlueLake"); len(active) != 1 || active[0].MessageID != 920 || !active[0].Until.Equal(latest) {
-		t.Fatalf("active snoozes = %+v, want #920 until %s", active, latest)
-	}
-	if calls := mail.callsFor("fetch_inbox"); len(calls) != 0 {
-		t.Fatalf("fetch_inbox calls = %+v; the notice was there, so Agent Mail shouldn't be asked", calls)
 	}
 }
