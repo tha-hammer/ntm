@@ -149,6 +149,12 @@ func runSetup(installWrappers, installHooks, force bool) error {
 		createdFiles = append(createdFiles, ".ntm/policy.yaml")
 	}
 
+	// Before the edits below: bd init commits AGENTS.md and .gitignore changes
+	beadsInitialized, beadsWarning, err := initBeadsIfAvailable(projectPath)
+	if err != nil {
+		return fmt.Errorf("initializing beads: %w", err)
+	}
+
 	// Write AGENTS.md
 	agentsChange, err := agentsmd.Ensure(projectPath, force)
 	if err != nil {
@@ -165,11 +171,6 @@ func runSetup(installWrappers, installHooks, force bool) error {
 			// Non-fatal, just warn
 			fmt.Fprintf(os.Stderr, "Warning: could not update .gitignore: %v\n", err)
 		}
-	}
-
-	beadsInitialized, beadsWarning, err := initBeadsIfAvailable(projectPath)
-	if err != nil {
-		return fmt.Errorf("initializing beads: %w", err)
 	}
 
 	// Install wrappers if requested
@@ -483,25 +484,42 @@ func initBeadsIfAvailable(projectPath string) (bool, string, error) {
 		return false, "", nil
 	}
 
-	if _, err := exec.LookPath("br"); err != nil {
-		return false, "beads_rust (br) not found in PATH; install beads_rust to enable .beads tracking", nil
+	if _, err := exec.LookPath("bd"); err != nil {
+		return false, "beads (bd) not found in PATH; install beads to enable .beads tracking", nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "br", "init", "--json")
+	// bd init makes a git commit. It takes in anything staged, plus edits to
+	// AGENTS.md, .gitignore and agent settings. Leave unfinished work alone.
+	if hasTrackedChanges(ctx, projectPath) {
+		return false, "beads not initialized: bd init makes a git commit that could include your uncommitted changes; commit them, then run: bd init --skip-agents --skip-hooks", nil
+	}
+
+	// ntm writes AGENTS.md itself and installs hooks only on request, so bd
+	// must not add its own.
+	cmd := exec.CommandContext(ctx, "bd", "init", "--non-interactive", "--quiet", "--skip-agents", "--skip-hooks")
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = projectPath
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return false, "", fmt.Errorf("br init timed out")
+			return false, "", fmt.Errorf("bd init timed out")
 		}
-		return false, "", fmt.Errorf("br init failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return false, "", fmt.Errorf("bd init failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	return true, "", nil
+}
+
+// hasTrackedChanges reports whether dir's repository has staged files or
+// edits to tracked files. A dir outside a repository has none.
+func hasTrackedChanges(ctx context.Context, dir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain", "--untracked-files=no")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	return err == nil && len(out) > 0
 }
 
 func registerAgentMailProject(projectPath, configPath string) (bool, string, error) {

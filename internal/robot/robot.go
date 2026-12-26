@@ -442,10 +442,10 @@ var setupToolSpecs = []setupToolSpec{
 		Required:    true,
 	},
 	{
-		Key:         "br",
-		Command:     "br",
+		Key:         "bd",
+		Command:     "bd",
 		VersionArgs: []string{"--version"},
-		Hint:        "Install beads_rust (br)",
+		Hint:        "Install beads (bd)",
 	},
 	{
 		Key:         "bv",

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -376,5 +377,72 @@ func TestBoolCallWithTimeout_TimesOut(t *testing.T) {
 	}
 	if value {
 		t.Fatal("expected false value when timeout occurs")
+	}
+}
+
+// stubBd puts a bd on PATH that records its arguments, and returns that file.
+func stubBd(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	argsFile := filepath.Join(bin, "args")
+	script := "#!/bin/sh\necho \"$@\" > '" + argsFile + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argsFile
+}
+
+func TestInitBeadsRunsBdWithoutItsAgentFilesOrHooks(t *testing.T) {
+	argsFile := stubBd(t)
+
+	initialized, warning, err := initBeadsIfAvailable(t.TempDir())
+	if err != nil || warning != "" || !initialized {
+		t.Fatalf("got (%v, %q, %v), want initialized", initialized, warning, err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(args)), "init --non-interactive --quiet --skip-agents --skip-hooks"; got != want {
+		t.Fatalf("bd args = %q, want %q", got, want)
+	}
+}
+
+func TestInitBeadsSkipsWhenChangesAreUncommitted(t *testing.T) {
+	commit := []string{"-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", "rules"}
+	cases := map[string][][]string{
+		"staged file":         {{"init"}, {"add", "AGENTS.md"}},
+		"edited tracked file": {{"init"}, {"add", "AGENTS.md"}, commit},
+	}
+	for name, gitSteps := range cases {
+		t.Run(name, func(t *testing.T) { testInitBeadsSkips(t, gitSteps) })
+	}
+}
+
+func testInitBeadsSkips(t *testing.T, gitSteps [][]string) {
+	argsFile := stubBd(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(path, []byte("rules"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range gitSteps {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(path, []byte("rules, half edited"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	initialized, warning, err := initBeadsIfAvailable(dir)
+	if err != nil || initialized || !strings.Contains(warning, "uncommitted changes") {
+		t.Fatalf("got (%v, %q, %v), want an uncommitted-changes warning", initialized, warning, err)
+	}
+	if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
+		t.Fatal("bd must not run while changes are uncommitted")
 	}
 }

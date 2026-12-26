@@ -136,7 +136,7 @@ func TestGetACFSStatus_WithFakeTools(t *testing.T) {
 		t.Fatalf("expected tools map to be present")
 	}
 	// Ensure core keys exist (installed may vary by environment).
-	for _, key := range []string{"tmux", "br", "bv", "cc", "cod", "gmi", "git"} {
+	for _, key := range []string{"tmux", "bd", "bv", "cc", "cod", "gmi", "git"} {
 		if _, ok := output.Tools[key]; !ok {
 			t.Fatalf("missing tool entry for %q", key)
 		}
