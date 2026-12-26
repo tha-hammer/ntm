@@ -1611,6 +1611,8 @@ func TestHandleRobotHealth_KernelError(t *testing.T) {
 // =============================================================================
 
 func TestHandleAgentSpawnV1_KernelError(t *testing.T) {
+	// A spawn that succeeds prepares the current directory for agents.
+	t.Chdir(t.TempDir())
 	srv, _ := setupTestServer(t)
 
 	rec := httptest.NewRecorder()

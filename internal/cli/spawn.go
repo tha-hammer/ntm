@@ -1700,7 +1700,9 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 	}
 
 	// Check if directory exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
+	if dirCreated {
 		if IsJSONOutput() {
 			// Auto-create directory without prompting in JSON mode
 			if err := os.MkdirAll(dir, 0755); err != nil {
@@ -1717,8 +1719,8 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			}
 			fmt.Printf("Created %s\n", dir)
 		}
-		initCreatedProjectGit(dir)
 	}
+	prepareProjectDir(dir, dirCreated)
 
 	// Calculate total panes needed
 	totalPanes := totalAgents

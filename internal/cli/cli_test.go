@@ -295,6 +295,9 @@ func TestRunQuickUsesDefaultProjectsBaseWhenConfigNil(t *testing.T) {
 	if _, err := os.Stat(want); err != nil {
 		t.Fatalf("expected project directory %q to exist: %v", want, err)
 	}
+	if _, err := os.Stat(filepath.Join(want, "AGENTS.md")); err != nil {
+		t.Fatalf("expected quick to create AGENTS.md: %v", err)
+	}
 }
 
 func TestResolveMessageScopeUsesSessionProjectDir(t *testing.T) {

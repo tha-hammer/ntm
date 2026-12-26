@@ -14,11 +14,11 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
+	"github.com/Dicklesworthstone/ntm/internal/agentsmd"
 	"github.com/Dicklesworthstone/ntm/internal/audit"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/claudeconfig"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/handoff"
 	"github.com/Dicklesworthstone/ntm/internal/pressure"
 	"github.com/Dicklesworthstone/ntm/internal/recovery"
@@ -538,12 +538,11 @@ func GetSpawn(opts SpawnOptions, cfg *config.Config) (*SpawnOutput, error) {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInternalError, "Check directory permissions")
 		return output, nil
 	}
-	// A directory created here becomes a git repository with an initial
-	// commit so agents can use worktrees; failure never blocks the spawn.
-	if dirCreated {
-		if _, err := git.InitRepository(dir); err != nil {
-			slog.Default().Warn("robot spawn: git init of new project directory failed", "dir", dir, "error", err)
-		}
+	// Agents get an AGENTS.md with the ntm commands, and a directory created
+	// here becomes a git repository with an initial commit so they can use
+	// worktrees. Failure never blocks the spawn.
+	if _, err := agentsmd.PrepareWorkDir(dir, dirCreated); err != nil {
+		slog.Default().Warn("robot spawn: preparing project directory failed", "dir", dir, "error", err)
 	}
 
 	// Create session if it doesn't exist

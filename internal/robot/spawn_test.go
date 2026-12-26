@@ -330,7 +330,7 @@ func TestGetSpawn_RobotMonitorDefaultFalseLeavesNoManifest(t *testing.T) {
 	sessionName := "test_robot_monitor_default_false"
 	cfg := spawnTestConfig() // RobotMonitorEnabled defaults to false
 
-	opts := SpawnOptions{Session: sessionName, CCCount: 1, NoUserPane: true}
+	opts := SpawnOptions{Session: sessionName, CCCount: 1, NoUserPane: true, WorkingDir: t.TempDir()}
 	resp, err := GetSpawn(opts, cfg)
 	if err != nil {
 		t.Fatalf("GetSpawn returned error: %v", err)

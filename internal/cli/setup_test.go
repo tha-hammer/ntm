@@ -4,10 +4,28 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Dicklesworthstone/ntm/internal/agentsmd"
 )
+
+// TestAgentsCommandsSectionFlagsExist keeps the AGENTS.md instructions in step
+// with the CLI: every flag they name must be a real ntm flag.
+func TestAgentsCommandsSectionFlagsExist(t *testing.T) {
+	rootCmd.InitDefaultHelpFlag()
+	flags := regexp.MustCompile(`--([a-z][a-z-]*)`).FindAllStringSubmatch(agentsmd.CommandsSection, -1)
+	if len(flags) == 0 {
+		t.Fatal("no flags found in the section")
+	}
+	for _, m := range flags {
+		if rootCmd.Flags().Lookup(m[1]) == nil && rootCmd.PersistentFlags().Lookup(m[1]) == nil {
+			t.Errorf("section names --%s, which ntm does not have", m[1])
+		}
+	}
+}
 
 func TestSetupCmd(t *testing.T) {
 	cmd := newSetupCmd()

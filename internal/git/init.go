@@ -10,11 +10,11 @@ import (
 
 var initGitCommandTimeout = 10 * time.Second
 
-// InitRepository makes dir a git repository with one empty commit so agents
-// can run `git worktree add` immediately (worktrees need a HEAD commit). A
-// dir already inside a repository is left untouched and reports false. No
-// remote is configured.
-func InitRepository(dir string) (bool, error) {
+// InitRepository makes dir a git repository with one commit so agents can run
+// `git worktree add` immediately (worktrees need a HEAD commit). The commit
+// holds the given files, or is empty when there are none. A dir already inside
+// a repository is left untouched and reports false. No remote is configured.
+func InitRepository(dir string, files ...string) (bool, error) {
 	if dir == "" {
 		return false, fmt.Errorf("init repository: empty directory")
 	}
@@ -23,6 +23,13 @@ func InitRepository(dir string) (bool, error) {
 	}
 	if out, err := runInitGit(dir, "init"); err != nil {
 		return false, fmt.Errorf("git init: %w: %s", err, out)
+	}
+
+	if len(files) > 0 {
+		// -f: a global gitignore must not keep the files out of the commit.
+		if out, err := runInitGit(dir, append([]string{"add", "-f", "--"}, files...)...); err != nil {
+			return true, fmt.Errorf("git add: %w: %s", err, out)
+		}
 	}
 
 	// Fall back to a generic ntm identity only when none is configured, so

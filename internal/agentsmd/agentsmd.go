@@ -1,14 +1,41 @@
-package cli
+// Package agentsmd writes the AGENTS.md file that tells coding agents how to
+// work in a project and which ntm commands to use.
+package agentsmd
 
 import (
 	"bytes"
+	_ "embed"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"text/template"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/util"
+)
+
+// FileName is the agent instruction file, at the root of a project.
+const FileName = "AGENTS.md"
+
+// commandsMarker identifies the ntm command section, so it is added only once.
+const commandsMarker = "<!-- ntm:commands -->"
+
+// CommandsSection tells agents to use ntm instead of raw tmux. New files end
+// with it, and it is appended to files that lack it.
+//
+//go:embed ntm_commands.md
+var CommandsSection string
+
+// Change reports what Ensure did.
+type Change int
+
+const (
+	Unchanged Change = iota
+	Created
+	Appended
 )
 
 type projectLanguage struct {
@@ -35,16 +62,15 @@ const agentsTemplate = `# AGENTS.md - NTM Agent Instructions
 - Read AGENTS.md and README.md before starting work.
 - Make focused, logical commits with detailed messages explaining the "why".
 - Push after committing so other agents and CI can see your work.
-- Use br for issue tracking; do not edit .beads files directly.
+- Use bd for issue tracking; do not edit .beads files directly.
 - Use bv --robot-triage to pick the next bead.
 - Use Agent Mail (MCP) for coordination and file reservations.
 - Use cass and cm to reuse prior context when needed.
 
-## Issue Tracking (br)
-- br ready --json
-- br update <id> --status in_progress --json
-- br close <id> --reason "Completed" --json
-- br sync --flush-only before git commit
+## Issue Tracking (bd)
+- bd ready --json
+- bd update <id> --claim --json
+- bd close <id> --reason "Completed" --json
 
 ## Triage (bv)
 - bv --robot-triage
@@ -153,24 +179,90 @@ func renderAgentsTemplate(projectDir string) (string, error) {
 		return "", fmt.Errorf("render AGENTS template: %w", err)
 	}
 
-	content := strings.TrimSpace(buf.String()) + "\n"
+	content := strings.TrimSpace(buf.String()) + "\n\n" + CommandsSection
 	return content, nil
 }
 
-func writeAgentsFile(projectDir string, force bool) (bool, error) {
-	path := filepath.Join(projectDir, "AGENTS.md")
-	if fileExists(path) && !force {
-		return false, nil
+// Ensure makes sure projectDir has an AGENTS.md with the ntm command section.
+// A missing file is created from the template. An existing file keeps all its
+// text and gets the section appended once. With force, an existing file is
+// replaced by the template.
+func Ensure(projectDir string, force bool) (Change, error) {
+	path := filepath.Join(projectDir, FileName)
+	// Lstat, so a broken symlink is reported by the read below, not replaced.
+	_, statErr := os.Lstat(path)
+	if force || os.IsNotExist(statErr) {
+		content, err := renderAgentsTemplate(projectDir)
+		if err != nil {
+			return Unchanged, err
+		}
+		if err := util.AtomicWriteFile(path, []byte(content), 0644); err != nil {
+			return Unchanged, fmt.Errorf("write AGENTS.md: %w", err)
+		}
+		return Created, nil
 	}
 
-	content, err := renderAgentsTemplate(projectDir)
+	existing, err := os.ReadFile(path)
 	if err != nil {
-		return false, err
+		return Unchanged, fmt.Errorf("read AGENTS.md: %w", err)
+	}
+	if bytes.Contains(existing, []byte(commandsMarker)) {
+		return Unchanged, nil
+	}
+	if err := appendCommands(path, existing); err != nil {
+		return Unchanged, fmt.Errorf("append to AGENTS.md: %w", err)
+	}
+	return Appended, nil
+}
+
+// appendCommands adds the section after one blank line. It opens the file for
+// appending, so the existing bytes, file mode and any symlink stay as they are.
+func appendCommands(path string, existing []byte) error {
+	separator := "\n"
+	switch {
+	case len(existing) == 0:
+		separator = ""
+	case !bytes.HasSuffix(existing, []byte("\n")):
+		separator = "\n\n"
 	}
 
-	if err := util.AtomicWriteFile(path, []byte(content), 0644); err != nil {
-		return false, fmt.Errorf("write AGENTS.md: %w", err)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
 	}
+	_, writeErr := f.WriteString(separator + CommandsSection)
+	return errors.Join(writeErr, f.Close())
+}
 
-	return true, nil
+// WorkDirResult reports what PrepareWorkDir did.
+type WorkDirResult struct {
+	Agents         Change
+	GitInitialized bool
+}
+
+// PrepareWorkDir readies a session's work directory for agents. It ensures
+// AGENTS.md and, when ntm just created the directory, makes it a git repository
+// whose first commit holds that file, so agent worktrees contain it too. In an
+// existing directory nothing is committed. The steps are independent: one
+// failing does not stop the other, and callers report the error and carry on.
+func PrepareWorkDir(dir string, dirCreated bool) (WorkDirResult, error) {
+	var result WorkDirResult
+	var agentsErr, gitErr error
+
+	result.Agents, agentsErr = Ensure(dir, false)
+	if dirCreated {
+		var files []string
+		if agentsErr == nil {
+			files = append(files, FileName)
+		}
+		if result.GitInitialized, gitErr = git.InitRepository(dir, files...); gitErr != nil {
+			gitErr = fmt.Errorf("git init failed: %w", gitErr)
+		}
+	}
+	return result, errors.Join(agentsErr, gitErr)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

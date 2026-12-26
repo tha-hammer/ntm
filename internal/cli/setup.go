@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentsmd"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
 	"github.com/Dicklesworthstone/ntm/internal/util"
@@ -35,6 +36,9 @@ Creates the .ntm/ directory structure with:
   - .ntm/logs/          - Agent log directory
   - .ntm/pids/          - Daemon PID files
   - .ntm/cache/         - Temporary cache files
+
+Also creates AGENTS.md, or adds the ntm commands to an existing one
+(--force replaces it).
 
 Optional:
   --wrappers    Install PATH wrappers for git/rm (safety interception)
@@ -146,12 +150,12 @@ func runSetup(installWrappers, installHooks, force bool) error {
 	}
 
 	// Write AGENTS.md
-	agentsCreated, err := writeAgentsFile(projectPath, force)
+	agentsChange, err := agentsmd.Ensure(projectPath, force)
 	if err != nil {
 		return err
 	}
-	if agentsCreated {
-		createdFiles = append(createdFiles, "AGENTS.md")
+	if agentsChange == agentsmd.Created {
+		createdFiles = append(createdFiles, agentsmd.FileName)
 	}
 
 	// Add .ntm to .gitignore if it exists
@@ -224,6 +228,9 @@ func runSetup(installWrappers, installHooks, force bool) error {
 		fmt.Printf("    %s %s\n", mutedStyle.Render("•"), file)
 	}
 	fmt.Println()
+	if agentsChange == agentsmd.Appended {
+		fmt.Printf("  %s Added ntm commands to AGENTS.md\n", okStyle.Render("✓"))
+	}
 
 	if wrappersInstalled {
 		fmt.Printf("  %s Installed PATH wrappers\n", okStyle.Render("✓"))

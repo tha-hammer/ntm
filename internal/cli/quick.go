@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentsmd"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 )
@@ -33,6 +34,7 @@ func newQuickCmd() *cobra.Command {
 	- Creates VSCode workspace settings
 	- Creates Claude Code configuration
 	- Creates basic .gitignore
+	- Creates AGENTS.md with project rules and the ntm commands
 
 Examples:
   ntm quick myproject           # Full setup
@@ -88,6 +90,7 @@ type quickResponse struct {
 	GitignoreCreated bool     `json:"gitignore_created"`
 	VSCodeCreated    bool     `json:"vscode_created"`
 	ClaudeCreated    bool     `json:"claude_created"`
+	AgentsCreated    bool     `json:"agents_created"`
 	TemplateApplied  string   `json:"template_applied,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
 }
@@ -194,6 +197,19 @@ func runQuick(name string, opts quickOptions) error {
 			if !IsJSONOutput() {
 				output.PrintSuccessf("Applied %s template", opts.Template)
 			}
+		}
+	}
+
+	// Create AGENTS.md last: its language rules come from the template's files
+	if change, err := agentsmd.Ensure(projectDir, false); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("failed to create AGENTS.md: %v", err))
+		if !IsJSONOutput() {
+			output.PrintWarningf("Failed to create AGENTS.md: %v", err)
+		}
+	} else {
+		res.AgentsCreated = change == agentsmd.Created
+		if !IsJSONOutput() {
+			printAgentsFileChange(change)
 		}
 	}
 

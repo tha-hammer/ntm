@@ -11,9 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Dicklesworthstone/ntm/internal/agentsmd"
 	"github.com/Dicklesworthstone/ntm/internal/audit"
 	"github.com/Dicklesworthstone/ntm/internal/config"
-	"github.com/Dicklesworthstone/ntm/internal/git"
 	"github.com/Dicklesworthstone/ntm/internal/hooks"
 	"github.com/Dicklesworthstone/ntm/internal/kernel"
 	"github.com/Dicklesworthstone/ntm/internal/output"
@@ -241,7 +241,9 @@ func runCreate(session string, panes int) (err error) {
 	}
 
 	// Check if directory exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
+	if dirCreated {
 		if IsJSONOutput() {
 			// In JSON mode, auto-create directory without prompting
 			if err := os.MkdirAll(dir, 0755); err != nil {
@@ -259,8 +261,8 @@ func runCreate(session string, panes int) (err error) {
 			}
 			fmt.Printf("Created %s\n", dir)
 		}
-		initCreatedProjectGit(dir)
 	}
+	prepareProjectDir(dir, dirCreated)
 
 	// Check if session already exists
 	if tmux.SessionExists(session) {
@@ -447,14 +449,16 @@ func buildCreateResponse(session string, panes int) (resp output.CreateResponse,
 	}
 
 	// Check if directory exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
+	_, statErr := os.Stat(dir)
+	dirCreated := os.IsNotExist(statErr)
+	if dirCreated {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return output.CreateResponse{}, fmt.Errorf("creating directory: %w", err)
 		}
-		// Kernel handler: never print here; a git init failure only logs.
-		if _, err := git.InitRepository(dir); err != nil {
-			slog.Default().Warn("sessions.create: git init of new project directory failed", "dir", dir, "error", err)
-		}
+	}
+	// Kernel handler: never print here; a failure only logs.
+	if _, err := agentsmd.PrepareWorkDir(dir, dirCreated); err != nil {
+		slog.Default().Warn("sessions.create: preparing project directory failed", "dir", dir, "error", err)
 	}
 
 	// Check if session already exists
