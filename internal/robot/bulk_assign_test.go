@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -755,4 +756,55 @@ func osReadFile(path string) ([]byte, error) {
 
 var osReadFileImpl = func(path string) ([]byte, error) {
 	return os.ReadFile(path)
+}
+
+// stubBdOutput puts a bd on PATH that prints output and records its arguments.
+func stubBdOutput(t *testing.T, output string) (argsFile string) {
+	t.Helper()
+	bin := t.TempDir()
+	argsFile = filepath.Join(bin, "args")
+	outFile := filepath.Join(bin, "out.json")
+	if err := os.WriteFile(outFile, []byte(output), 0644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\necho \"$@\" > '%s'\ncat '%s'\n", argsFile, outFile)
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argsFile
+}
+
+func TestFetchBeadDetailsReadsBlockersFromBd(t *testing.T) {
+	stubBdOutput(t, `[{"id":"bd-1","title":"Build it","issue_type":"task","dependencies":[
+		{"id":"bd-3","dependency_type":"blocks"},
+		{"id":"bd-2","dependency_type":"blocks"},
+		{"id":"bd-9","dependency_type":"related"}
+	]}]`)
+
+	got, err := fetchBeadDetails(t.TempDir(), "bd-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := BeadDetails{Title: "Build it", Type: "task", Dependencies: []string{"bd-2", "bd-3"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestGatherClaimActivityAsksBdForAllIssues(t *testing.T) {
+	now := time.Now().UTC()
+	argsFile := stubBdOutput(t, fmt.Sprintf(`[{"id":"bd-1","updated_at":%q}]`, now.Format(time.RFC3339)))
+
+	got := gatherClaimActivity(t.TempDir(), "pane", time.Hour, now)
+	if !got.anyLabeledBead || got.claimsInWindow != 1 {
+		t.Fatalf("got %+v, want one labeled bead changed in the window", got)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(args)), "list --label pane --all --limit 0 --json"; got != want {
+		t.Fatalf("bd args = %q, want %q", got, want)
+	}
 }

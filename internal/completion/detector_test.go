@@ -1011,3 +1011,19 @@ func TestIdleTimeoutWithOpenBeadReportsFailed(t *testing.T) {
 		t.Errorf("failed idle event should carry a fail reason")
 	}
 }
+
+func TestCheckBeadClosedIgnoresDependencyStatus(t *testing.T) {
+	bin := t.TempDir()
+	script := `#!/bin/sh
+echo '[{"id":"bd-1","status": "open","dependencies":[{"id":"bd-2","status": "closed"}]}]'
+`
+	if err := os.WriteFile(bin+"/br", []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	closed, err := (&CompletionDetector{}).checkBeadClosed(context.Background(), "bd-1")
+	if err != nil || closed {
+		t.Fatalf("got (%v, %v), want open: only its dependency is closed", closed, err)
+	}
+}

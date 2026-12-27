@@ -293,15 +293,15 @@ func commitBodyHasTokenLine(body, token string) bool {
 // gatherClaimActivity is a bounded, best-effort bead read keyed by the pane
 // label. It is the SECONDARY ("and/or") signal per the design.
 //
-// LIMITATION (documented deliberately): beads_rust exposes no per-pane→bead
+// LIMITATION (documented deliberately): beads exposes no per-pane→bead
 // binding and no per-window status-transition ledger. The only cleanly
-// available signal is `br list --label <pane-label>` plus the issue's
+// available signal is `bd list --label <pane-label>` plus the issue's
 // updated_at/closed_at. We therefore count beads carrying this pane's label
 // whose status changed within the window as a CONSERVATIVE PROXY for
 // claim/close transitions — it can under- or over-count relative to a true
 // transition ledger (e.g. a label re-applied for an unrelated edit bumps
 // updated_at). It is never used to flip is_working; at worst it raises
-// confidence or suppresses the advisory wedge tell. Any error (br missing, no
+// confidence or suppresses the advisory wedge tell. Any error (bd missing, no
 // .beads workspace, timeout) degrades to zero — never a wedge.
 func gatherClaimActivity(dir, label string, window time.Duration, now time.Time) claimActivity {
 	var out claimActivity
@@ -312,7 +312,7 @@ func gatherClaimActivity(dir, label string, window time.Duration, now time.Time)
 	ctx, cancel := context.WithTimeout(context.Background(), semanticReadTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "br", "list", "--label", label, "--include-closed", "--json")
+	cmd := exec.CommandContext(ctx, "bd", "list", "--label", label, "--all", "--limit", "0", "--json")
 	cmd.Dir = dir
 	raw, err := cmd.Output()
 	if err != nil {
@@ -321,27 +321,24 @@ func gatherClaimActivity(dir, label string, window time.Duration, now time.Time)
 	return countClaimsInWindow(raw, window, now)
 }
 
-// brListResponse is the subset of `br list --json` we parse.
-type brListResponse struct {
-	Issues []struct {
-		Status    string `json:"status"`
-		UpdatedAt string `json:"updated_at"`
-		ClosedAt  string `json:"closed_at"`
-	} `json:"issues"`
+// bdListIssue is the subset of each `bd list --json` array element we parse.
+type bdListIssue struct {
+	UpdatedAt string `json:"updated_at"`
+	ClosedAt  string `json:"closed_at"`
 }
 
-// countClaimsInWindow is the PURE parser over `br list --json` output, separated
+// countClaimsInWindow is the PURE parser over `bd list --json` output, separated
 // for direct fixture testing. It counts labeled beads whose status changed
 // (updated_at or closed_at) within the window.
 func countClaimsInWindow(raw []byte, window time.Duration, now time.Time) claimActivity {
 	var out claimActivity
-	var resp brListResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
+	var issues []bdListIssue
+	if err := json.Unmarshal(raw, &issues); err != nil {
 		return out
 	}
-	out.anyLabeledBead = len(resp.Issues) > 0
+	out.anyLabeledBead = len(issues) > 0
 	cutoff := now.Add(-window)
-	for _, issue := range resp.Issues {
+	for _, issue := range issues {
 		if withinWindow(issue.ClosedAt, cutoff) || withinWindow(issue.UpdatedAt, cutoff) {
 			out.claimsInWindow++
 		}
@@ -356,7 +353,7 @@ func withinWindow(ts string, cutoff time.Time) bool {
 	}
 	parsed, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
-		// br emits RFC3339 with sub-second precision; RFC3339Nano covers it.
+		// Timestamps may be RFC3339 with sub-second precision; RFC3339Nano covers it.
 		parsed, err = time.Parse(time.RFC3339Nano, ts)
 		if err != nil {
 			return false

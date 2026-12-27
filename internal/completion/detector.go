@@ -3,11 +3,11 @@ package completion
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
@@ -483,10 +483,14 @@ func (d *CompletionDetector) checkBeadClosed(ctx context.Context, beadID string)
 		return false, err
 	}
 
-	// Check for closed status in JSON output
-	outputStr := string(output)
-	return strings.Contains(outputStr, `"status":"closed"`) ||
-		strings.Contains(outputStr, `"status": "closed"`), nil
+	// Read the bead's own status: its dependencies list their statuses too.
+	var issues []struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(output, &issues); err != nil {
+		return false, fmt.Errorf("parse br show output: %w", err)
+	}
+	return len(issues) > 0 && issues[0].Status == "closed", nil
 }
 
 // matchCompletionPatterns checks output against completion patterns

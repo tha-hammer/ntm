@@ -286,11 +286,11 @@ func TestCountClaimsInWindow(t *testing.T) {
 	recent := now.Add(-5 * time.Minute).Format(time.RFC3339)
 	old := now.Add(-3 * time.Hour).Format(time.RFC3339)
 
-	raw := []byte(fmt.Sprintf(`{"issues":[
+	raw := []byte(fmt.Sprintf(`[
 		{"status":"in_progress","updated_at":%q,"closed_at":""},
 		{"status":"closed","updated_at":%q,"closed_at":%q},
 		{"status":"open","updated_at":%q,"closed_at":""}
-	]}`, recent, old, recent, old))
+	]`, recent, old, recent, old))
 
 	got := countClaimsInWindow(raw, 30*time.Minute, now)
 	if !got.anyLabeledBead {
@@ -303,7 +303,7 @@ func TestCountClaimsInWindow(t *testing.T) {
 
 func TestCountClaimsInWindowEmptyAndMalformed(t *testing.T) {
 	now := time.Now()
-	if got := countClaimsInWindow([]byte(`{"issues":[]}`), time.Minute, now); got.anyLabeledBead || got.claimsInWindow != 0 {
+	if got := countClaimsInWindow([]byte(`[]`), time.Minute, now); got.anyLabeledBead || got.claimsInWindow != 0 {
 		t.Fatalf("empty issues should yield zero, got %+v", got)
 	}
 	if got := countClaimsInWindow([]byte("not json"), time.Minute, now); got.anyLabeledBead || got.claimsInWindow != 0 {

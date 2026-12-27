@@ -880,11 +880,11 @@ func fetchBeadTitle(dir, beadID string) (string, error) {
 }
 
 func fetchBeadDetails(dir, beadID string) (BeadDetails, error) {
-	cmd := exec.Command("br", "show", beadID, "--json")
+	cmd := exec.Command("bd", "show", beadID, "--json")
 	cmd.Dir = dir
 	output, err := cmd.Output()
 	if err != nil {
-		return BeadDetails{}, fmt.Errorf("br show %s failed: %w", beadID, err)
+		return BeadDetails{}, fmt.Errorf("bd show %s failed: %w", beadID, err)
 	}
 
 	var issues []struct {
@@ -892,11 +892,11 @@ func fetchBeadDetails(dir, beadID string) (BeadDetails, error) {
 		IssueType    string `json:"issue_type"`
 		Dependencies []struct {
 			ID      string `json:"id"`
-			DepType string `json:"dep_type"`
+			DepType string `json:"dependency_type"`
 		} `json:"dependencies"`
 	}
 	if err := json.Unmarshal(output, &issues); err != nil {
-		return BeadDetails{}, fmt.Errorf("parse br show output: %w", err)
+		return BeadDetails{}, fmt.Errorf("parse bd show output: %w", err)
 	}
 	if len(issues) == 0 || issues[0].Title == "" {
 		return BeadDetails{}, fmt.Errorf("bead %s not found", beadID)
