@@ -37,6 +37,10 @@ const (
 
 	// registrationTokenArg is the tool argument holding an agent's token.
 	registrationTokenArg = "registration_token"
+
+	// postJSONErrorBodyLimit is how much of an unexpected REST answer an
+	// error quotes.
+	postJSONErrorBodyLimit = 300
 )
 
 // Client provides methods to interact with the Agent Mail API.
@@ -601,6 +605,53 @@ func (c *Client) ReadResource(ctx context.Context, uri string) (json.RawMessage,
 	}
 
 	return rpcResp.Result, nil
+}
+
+// postJSON sends body as JSON to one of Agent Mail's REST paths (such as
+// "/reminders/import") with the bearer token, and decodes a 200 answer into
+// out. op names the call in errors. A server that can't be reached or answers
+// 5xx is ErrServerUnavailable, and 401 is ErrUnauthorized.
+func (c *Client) postJSON(ctx context.Context, op, path string, body, out any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return NewAPIError(op, 0, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpBaseURL()+path, bytes.NewReader(payload))
+	if err != nil {
+		return NewAPIError(op, 0, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return NewAPIError(op, 0, ErrTimeout)
+		}
+		return NewAPIError(op, 0, ErrServerUnavailable)
+	}
+	defer resp.Body.Close()
+
+	// Read response body (limit to 10MB to prevent DoS/OOM)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		return NewAPIError(op, 0, err)
+	}
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return NewAPIError(op, resp.StatusCode, ErrUnauthorized)
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return NewAPIError(op, resp.StatusCode, ErrServerUnavailable)
+	case resp.StatusCode != http.StatusOK:
+		detail := strings.TrimSpace(string(respBody[:min(len(respBody), postJSONErrorBodyLimit)]))
+		return NewAPIError(op, resp.StatusCode, fmt.Errorf("unexpected status: %s: %s", resp.Status, detail))
+	}
+	if err := json.Unmarshal(respBody, out); err != nil {
+		return NewAPIError(op, 0, err)
+	}
+	return nil
 }
 
 // httpBaseURL returns the HTTP REST API base URL derived from the MCP base URL.

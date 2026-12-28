@@ -650,3 +650,22 @@ func TestCodexHomeDir(t *testing.T) {
 		t.Fatalf("CodexHomeDir() = %q", got)
 	}
 }
+
+// Loop 7, Behavior 20 (corrected after Sprint 2's human test): Codex asks to
+// trust a new folder on first launch whatever its flags, so an untrusted
+// folder always gets the trust notice, and the other notices come first.
+func TestCodexHookNotice(t *testing.T) {
+	trustNotice := "Codex will ask you to trust /p on first launch; press Enter to accept. ntm's turn-end hook runs after that."
+	if got := codexHookNotice("/p", CodexApproval{State: ApprovalGranted}, nil); got != trustNotice {
+		t.Fatalf("untrusted folder notice = %q, want %q", got, trustNotice)
+	}
+	if got := codexHookNotice("/p", CodexApproval{State: ApprovalGranted, FolderTrusted: true}, nil); got != "" {
+		t.Fatalf("trusted folder notice = %q, want none", got)
+	}
+	if got := codexHookNotice("/p", CodexApproval{State: ApprovalUnknown}, errors.New("boom")); !strings.Contains(got, "not approved in /p: boom") {
+		t.Fatalf("approval notice = %q", got)
+	}
+	if got := codexHookNotice("/p", CodexApproval{State: ApprovalDisabled}, nil); !strings.Contains(got, "turned off in /hooks for /p") {
+		t.Fatalf("turned-off notice = %q", got)
+	}
+}

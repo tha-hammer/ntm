@@ -143,6 +143,16 @@ func (s *Store) Migrate() error {
 	return ApplyMigrations(s.db)
 }
 
+// MigrateThrough applies pending migrations up to and including version, and
+// no later ones. It is for tests and tools that need a database as an older
+// ntm left it, such as one with migration 018's told_records table before 019
+// drops it. ntm itself always uses Migrate.
+func (s *Store) MigrateThrough(version int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return applyMigrationsUpTo(s.db, version)
+}
+
 // Path returns the database file path.
 func (s *Store) Path() string {
 	return s.path

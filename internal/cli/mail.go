@@ -18,8 +18,6 @@ import (
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
-	"github.com/Dicklesworthstone/ntm/internal/robot"
-	"github.com/Dicklesworthstone/ntm/internal/state"
 	"github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/internal/util"
@@ -1126,19 +1124,20 @@ func parseSnoozeUntil(raw string, now time.Time) (time.Time, error) {
 	return time.Time{}, errSnoozeUntilForm
 }
 
-// snoozeInboxLimit is how far back the inbox check looks for a message that
-// has no notice yet: the most Agent Mail's fetch_inbox returns.
-const snoozeInboxLimit = 1000
+// snoozeTimeout bounds the snooze_message call.
+const snoozeTimeout = 30 * time.Second
 
-// newMailSnoozeCmd lets an agent defer one of its messages. Reminders leave
-// the message out until the time, then include it once.
+// newMailSnoozeCmd lets an agent defer one of its messages in Agent Mail.
+// Reminders (Agent Mail's and ntm's Stop hooks, the idle nudge) leave the
+// message out until the time, then include it once.
 func newMailSnoozeCmd() *cobra.Command {
 	var until, project string
 	cmd := &cobra.Command{
 		Use:   "snooze <message-id> --until <time>",
 		Short: "Defer one of your Agent Mail messages until a time",
-		Long: `Snooze one of your Agent Mail messages. The Stop hook and the idle nudge leave it
-out of reminders until the time, then remind you about it once.
+		Long: `Snooze one of your Agent Mail messages. Agent Mail saves the snooze; the Stop
+hooks and the idle nudge leave the message out of reminders until the time,
+then remind you about it once.
 
 You are the agent named by AGENT_NAME, MCP_AGENT_MAIL_AGENT_NAME or the Agent Mail
 breadcrumb, and only your own messages can be snoozed. Snoozing again replaces
@@ -1172,12 +1171,11 @@ func runMailSnooze(cmd *cobra.Command, rawID, rawUntil, projectFlag string) erro
 	if err != nil || id <= 0 {
 		return fmt.Errorf("message id must be a positive number, got %q", rawID)
 	}
-	now := time.Now().UTC()
+	// Whole seconds: Agent Mail gets the time as RFC3339, so the "in" shown
+	// is the duration asked for.
+	now := time.Now().UTC().Truncate(time.Second)
 	until, err := parseSnoozeUntil(rawUntil, now)
 	if err != nil {
-		return err
-	}
-	if err := state.ValidateSnoozeUntil(until, now); err != nil {
 		return err
 	}
 	cwd, _ := os.Getwd()
@@ -1188,23 +1186,11 @@ func runMailSnooze(cmd *cobra.Command, rawID, rawUntil, projectFlag string) erro
 	}
 	project := stopHookProject(projectFlag, os.Getenv, cwd)
 
-	store, err := openProcessStateStore()
-	if err != nil {
-		return fmt.Errorf("open state store: %w", err)
-	}
-	notice, err := store.GetAddressedAttentionEvent(project, agent, id)
-	if err != nil {
-		return err
-	}
-	if notice == nil {
-		if err := recordOwnMailNotice(project, agent, identity, id); err != nil {
-			return err
-		}
-	}
-	saved, err := store.SnoozeAddressedMessage(state.SnoozeRequest{ProjectKey: project, AgentName: agent, MessageID: id, Until: until, Now: now})
-	if errors.Is(err, state.ErrNoAddressedEvent) {
-		return fmt.Errorf("message %d's notice for %s couldn't be saved, so it can't be snoozed; try again", id, agent)
-	}
+	// Agent Mail keeps the snooze and checks the time and the message: its
+	// own error text says why it refused.
+	ctx, cancel := context.WithTimeout(context.Background(), snoozeTimeout)
+	defer cancel()
+	saved, err := agentMailClientFor(project, identity).SnoozeMessage(ctx, project, agent, id, until)
 	if err != nil {
 		return err
 	}
@@ -1214,28 +1200,6 @@ func runMailSnooze(cmd *cobra.Command, rawID, rawUntil, projectFlag string) erro
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Snoozed message %d until %s (in %s).\n", id, saved.Format(time.RFC3339), formatDuration(saved.Sub(now)))
 	return nil
-}
-
-// recordOwnMailNotice records the notice for a message nothing has announced
-// yet, after checking with Agent Mail that it is in this agent's own inbox.
-func recordOwnMailNotice(project, agent string, identity agentmail.HookIdentity, id int64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	msgs, err := agentMailClientFor(project, identity).FetchInbox(ctx, agentmail.FetchInboxOptions{
-		ProjectKey: project,
-		AgentName:  agent,
-		Limit:      snoozeInboxLimit,
-	})
-	if err != nil {
-		return fmt.Errorf("can't check message %d with Agent Mail: %w", id, err)
-	}
-	for _, msg := range msgs {
-		if int64(msg.ID) == id {
-			robot.GetAttentionFeed().RecordMailNotice(project, agent, msg)
-			return nil
-		}
-	}
-	return fmt.Errorf("message %d isn't in %s's Agent Mail inbox", id, agent)
 }
 
 // mailJSONEnabled reports whether a mail command should print JSON.

@@ -80,7 +80,10 @@ func InstallAndApproveCodexStopHook(workDir, ntmPath, projectKey, codexHome stri
 }
 
 // codexHookNotice is what you need to know about ntm's Codex hook in folder,
-// or "" when Codex will run it.
+// or "" when Codex will run it. Codex asks to trust a new folder on its first
+// launch there even with --dangerously-bypass-approvals-and-sandbox (Codex
+// 0.164 on rocketman, Loop 7 Sprint 2's human test), so an untrusted folder
+// always gets the trust notice.
 func codexHookNotice(folder string, approval CodexApproval, err error) string {
 	switch {
 	case approval.State == ApprovalDisabled:
@@ -92,7 +95,7 @@ func codexHookNotice(folder string, approval CodexApproval, err error) string {
 		}
 		return fmt.Sprintf("Codex hook not approved in %s: %s. Codex will show its \"Hooks need review\" screen; choose \"Trust all and continue\".", folder, reason)
 	case !approval.FolderTrusted:
-		return fmt.Sprintf("Codex will ask you to trust %s before ntm's turn-end hook can run there. Accept it when you attach.", folder)
+		return fmt.Sprintf("Codex will ask you to trust %s on first launch; press Enter to accept. ntm's turn-end hook runs after that.", folder)
 	}
 	return ""
 }
