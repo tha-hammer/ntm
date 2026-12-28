@@ -9,12 +9,10 @@ import (
 )
 
 func TestResolveBeads_StructuredFormResolvesIDs(t *testing.T) {
-	const fixture = `{
-  "issues": [
+	const fixture = `[
     {"id": "bd-h001", "title": "First", "description": "d1", "labels": ["hypothesis"], "status": "active"},
     {"id": "bd-h002", "title": "Second", "description": "d2", "labels": ["hypothesis"], "status": "active"}
-  ]
-}`
+]`
 
 	var capturedArgs []string
 	r := &IterationSourceResolver{
@@ -114,7 +112,7 @@ func TestResolveBeads_EmptyResultIsNotError(t *testing.T) {
 			RunShell: func(context.Context, string) ([]byte, error) { return []byte(""), nil },
 		},
 		"structured": {
-			RunBr: func(context.Context, []string) ([]byte, error) { return []byte(`{"issues":[]}`), nil },
+			RunBr: func(context.Context, []string) ([]byte, error) { return []byte(`[]`), nil },
 		},
 		"structured-empty-stdout": {
 			RunBr: func(context.Context, []string) ([]byte, error) { return []byte(""), nil },
@@ -189,7 +187,7 @@ func TestResolveBeads_BrJSONParseError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected parse error")
 	}
-	if !strings.Contains(err.Error(), "parse br --json output") {
+	if !strings.Contains(err.Error(), "parse bd --json output") {
 		t.Errorf("unexpected error: %v", err)
 	}
 }

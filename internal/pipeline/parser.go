@@ -501,7 +501,7 @@ func validateStep(step *Step, stepField string, stepIDs map[string]bool, result 
 		result.addError(ParseError{
 			Field:   stepField,
 			Message: "step cannot combine bead_query with prompt, command, template, parallel, loop, foreach, branch, or Agent Mail step kinds",
-			Hint:    "bead_query runs a structured br query and stores its result through output_var",
+			Hint:    "bead_query runs a structured bd query and stores its result through output_var",
 		})
 	}
 

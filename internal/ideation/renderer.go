@@ -204,7 +204,7 @@ func candidateDependencies(candidate IdeaCandidate, opts RoadmapRenderOptions) [
 
 func brCreateCommand(bead ProposedBead) string {
 	parts := []string{
-		"br create --dry-run",
+		"bd create --dry-run",
 		"--title " + shellQuote(bead.Title),
 		"--type " + shellQuote(bead.IssueType),
 		"--priority " + fmt.Sprintf("%d", bead.Priority),
@@ -231,7 +231,7 @@ func brCreateCommand(bead ProposedBead) string {
 func brDependencyCommands(bead ProposedBead) []string {
 	commands := make([]string, 0, len(bead.Dependencies))
 	for _, dep := range bead.Dependencies {
-		commands = append(commands, fmt.Sprintf("br dep add --type %s %s %s", shellQuote(dep.Type), shellQuote(bead.Ref), shellQuote(dep.ID)))
+		commands = append(commands, fmt.Sprintf("bd dep add --type %s %s %s", shellQuote(dep.Type), shellQuote(bead.Ref), shellQuote(dep.ID)))
 	}
 	return commands
 }

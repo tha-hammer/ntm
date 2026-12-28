@@ -16,7 +16,7 @@ import (
 
 // IterationSourceResolver expands foreach iteration source expressions into
 // concrete []interface{} item lists. Runners are injectable for tests; nil
-// runners default to real /bin/sh and `br` exec.
+// runners default to real /bin/sh and `bd` exec.
 type IterationSourceResolver struct {
 	ProjectDir string
 	RunShell   func(ctx context.Context, shellCmd string) ([]byte, error)
@@ -100,14 +100,14 @@ func (r *IterationSourceResolver) ResolveModels(ctx context.Context, models Stri
 // ResolveBeads expands a foreach.Beads expression to a list of bead records.
 //
 // Two input forms:
-//   - Shell pipe: "$(br list --label=hypothesis ... | jq ...)" — execute the
+//   - Shell pipe: "$(bd list --label=hypothesis ... | jq ...)" — execute the
 //     shell command; if stdout parses as a JSON array, each element becomes an
 //     iteration item; otherwise stdout is line-delimited and each non-empty
 //     line is treated as a bead ID string.
 //   - Structured query: "hypothesis,state:active" — comma-separated terms.
 //     Bare tokens are treated as labels (AND); `key:value` terms map to
-//     `br list` flags (status/state, type, priority, assignee). The resolver
-//     shells out to `br list --json` and returns one map per bead with at
+//     `bd list` flags (status/state, type, priority, assignee). The resolver
+//     shells out to `bd list --json` and returns one map per bead with at
 //     minimum {id, title, description, labels, status}, suitable for
 //     ${item.id}, ${item.title}, etc.
 //
@@ -132,7 +132,7 @@ func (r *IterationSourceResolver) ResolveBeads(ctx context.Context, expr string)
 	}
 	out, err := r.runBr(ctx, args)
 	if err != nil {
-		return nil, fmt.Errorf("br list failed: %w", err)
+		return nil, fmt.Errorf("bd list failed: %w", err)
 	}
 	return parseBrListJSON(out)
 }
@@ -374,11 +374,11 @@ func normalizeJSONNumbers(value interface{}) interface{} {
 }
 
 // parseStructuredBeadsQuery turns "label1,label2,key:value,..." into the
-// argv for `br list --json`. Bare tokens become --label flags (AND logic).
+// argv for `bd list --json`. Bare tokens become --label flags (AND logic).
 // Recognised key:value forms: status/state, type, priority, assignee.
 //
 // `--limit 0` is appended unconditionally so the foreach iteration set is the
-// complete match — without it `br list` returns its default page size and
+// complete match — without it `bd list` returns its default page size and
 // foreach silently skips every bead beyond the first page (bd-ftsqw).
 func parseStructuredBeadsQuery(expr string) ([]string, error) {
 	args := []string{"list", "--json", "--limit", "0"}
@@ -424,21 +424,19 @@ func splitKV(s string) (key, value string, hasColon bool) {
 	return s[:idx], s[idx+1:], true
 }
 
-// parseBrListJSON parses `br list --json` output (an object with "issues":
-// [...]) into []interface{} of map records. Empty output yields zero items.
+// parseBrListJSON parses `bd list --json` output (an array of issues) into
+// []interface{} of map records. Empty output yields zero items.
 func parseBrListJSON(out []byte) ([]interface{}, error) {
 	trimmed := strings.TrimSpace(string(out))
 	if trimmed == "" {
 		return []interface{}{}, nil
 	}
-	var doc struct {
-		Issues []map[string]interface{} `json:"issues"`
+	var issues []map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &issues); err != nil {
+		return nil, fmt.Errorf("parse bd --json output: %w", err)
 	}
-	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
-		return nil, fmt.Errorf("parse br --json output: %w", err)
-	}
-	items := make([]interface{}, 0, len(doc.Issues))
-	for _, issue := range doc.Issues {
+	items := make([]interface{}, 0, len(issues))
+	for _, issue := range issues {
 		items = append(items, issue)
 	}
 	return items, nil
@@ -552,12 +550,12 @@ func (r *IterationSourceResolver) runShell(ctx context.Context, shellCmd string)
 	return cmd.Output()
 }
 
-// runBr executes the br CLI with the given args, defaulting to ProjectDir.
+// runBr executes the bd CLI with the given args, defaulting to ProjectDir.
 func (r *IterationSourceResolver) runBr(ctx context.Context, args []string) ([]byte, error) {
 	if r.RunBr != nil {
 		return r.RunBr(ctx, args)
 	}
-	cmd := exec.CommandContext(ctx, "br", args...)
+	cmd := exec.CommandContext(ctx, "bd", args...)
 	if r.ProjectDir != "" {
 		cmd.Dir = r.ProjectDir
 	}

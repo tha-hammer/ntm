@@ -137,11 +137,11 @@ func TestExecuteBeadQueryCapturesTypedRecords(t *testing.T) {
 		if !reflect.DeepEqual(args, wantArgs) {
 			t.Fatalf("br args = %#v, want %#v", args, wantArgs)
 		}
-		return []byte(`{"issues":[
+		return []byte(`[
 			{"id":"bd-1","title":"One","description":"first","labels":["hypothesis","phase-4"],"status":"open","priority":1,"issue_type":"task"},
 			{"id":"bd-2","title":"Two","labels":["other"],"status":"open","priority":1,"issue_type":"task"},
 			{"id":"bd-3","title":"Three","labels":["hypothesis"],"status":"closed","priority":1,"issue_type":"task"}
-		]}`), nil
+		]`), nil
 	}
 
 	executor := NewExecutor(config)
@@ -246,10 +246,10 @@ func TestBeadQuerySubstitutesVariablesInArgsAndFilter(t *testing.T) {
 		if !reflect.DeepEqual(args, wantArgs) {
 			t.Fatalf("br args = %#v, want %#v", args, wantArgs)
 		}
-		return []byte(`{"issues":[
+		return []byte(`[
 			{"id":"bd-1","status":"open","labels":["hypothesis"],"priority":1,"issue_type":"task"},
 			{"id":"bd-2","status":"closed","labels":["hypothesis"],"priority":1,"issue_type":"task"}
-		]}`), nil
+		]`), nil
 	}
 
 	executor := NewExecutor(config)
@@ -422,7 +422,7 @@ func TestExecuteBeadQuery_DryRun_SanitizesControlBytes(t *testing.T) {
 	if !strings.Contains(result.Output, "payload") {
 		t.Errorf("dry-run bead_query banner dropped the trailing payload after sanitizing controls: %q", result.Output)
 	}
-	if !strings.Contains(result.Output, "Would run br") {
+	if !strings.Contains(result.Output, "Would run bd") {
 		t.Errorf("dry-run bead_query banner missing canonical prefix: %q", result.Output)
 	}
 }

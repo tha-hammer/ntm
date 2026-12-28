@@ -68,10 +68,10 @@ func (collector Collector) CollectBR(ctx context.Context, snapshot *IdeaEvidence
 		return
 	}
 	opts = normalizeCollectorOptions(opts)
-	ready := collector.collectBRIssues(ctx, opts, "br:ready", "ready", []string{"ready", "--json", "--no-auto-flush", "--no-auto-import"})
-	open := collector.collectBRIssues(ctx, opts, "br:open", "open", []string{"list", "--status", "open", "--limit", "0", "--json", "--no-auto-flush", "--no-auto-import"})
-	inProgress := collector.collectBRIssues(ctx, opts, "br:in_progress", "in_progress", []string{"list", "--status", "in_progress", "--limit", "0", "--json", "--no-auto-flush", "--no-auto-import"})
-	closed := collector.collectBRIssues(ctx, opts, "br:closed", "closed", []string{"list", "--status", "closed", "--all", "--limit", strconv.Itoa(opts.RecentClosedLimit), "--sort", "updated_at", "--json", "--no-auto-flush", "--no-auto-import"})
+	ready := collector.collectBRIssues(ctx, opts, "br:ready", "ready", []string{"ready", "--limit", "0", "--json"})
+	open := collector.collectBRIssues(ctx, opts, "br:open", "open", []string{"list", "--status", "open", "--limit", "0", "--json"})
+	inProgress := collector.collectBRIssues(ctx, opts, "br:in_progress", "in_progress", []string{"list", "--status", "in_progress", "--limit", "0", "--json"})
+	closed := collector.collectBRIssues(ctx, opts, "br:closed", "closed", []string{"list", "--status", "closed", "--all", "--limit", strconv.Itoa(opts.RecentClosedLimit), "--sort", "updated", "--json"})
 
 	for _, group := range []struct {
 		sourceID string
@@ -234,7 +234,7 @@ func (collector Collector) CollectSupportBundles(snapshot *IdeaEvidenceSnapshot,
 }
 
 func (collector Collector) collectBRIssues(ctx context.Context, opts CollectorOptions, sourceID, label string, args []string) brIssuesResult {
-	output, err := collector.runCommand(ctx, opts, "br", args)
+	output, err := collector.runCommand(ctx, opts, "bd", args)
 	if err != nil {
 		return brIssuesResult{err: fmt.Errorf("%s: %w", sourceID, err)}
 	}

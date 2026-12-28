@@ -1381,7 +1381,7 @@ func TestOnSuccessFiresForTopLevelForeach(t *testing.T) {
 func TestOnSuccessFiresForTopLevelBeadQuery(t *testing.T) {
 	cfg := DefaultExecutorConfig("on-success-bead-query")
 	cfg.BeadQueryRunBr = func(ctx context.Context, args []string) ([]byte, error) {
-		return []byte(`{"issues":[]}`), nil
+		return []byte(`[]`), nil
 	}
 	executor := NewExecutor(cfg)
 

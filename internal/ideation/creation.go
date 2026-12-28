@@ -153,7 +153,7 @@ func RunBeadCreation(ctx context.Context, plan RoadmapPlan, opts BeadCreationOpt
 			continue
 		}
 		args := beadCreateArgs(bead, false)
-		command := commandString("br", args)
+		command := commandString("bd", args)
 		output, err := runBeadCreateCommand(ctx, runner, opts, args)
 		if err != nil {
 			report.Success = false
@@ -199,7 +199,7 @@ func RunBeadCreation(ctx context.Context, plan RoadmapPlan, opts BeadCreationOpt
 func runBeadCreateCommand(ctx context.Context, runner CommandRunner, opts BeadCreationOptions, args []string) ([]byte, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, opts.CommandTimeout)
 	defer cancel()
-	return runner.Run(commandCtx, opts.ProjectDir, "br", args)
+	return runner.Run(commandCtx, opts.ProjectDir, "bd", args)
 }
 
 func normalizeBeadCreationOptions(opts BeadCreationOptions, plan RoadmapPlan) BeadCreationOptions {
@@ -227,7 +227,7 @@ func blockBeadCreation(report BeadCreationReport, code, message string, commands
 func beadCreateCommands(plan RoadmapPlan, dryRun bool) []string {
 	commands := make([]string, 0, len(plan.ProposedBeads))
 	for _, bead := range plan.ProposedBeads {
-		commands = append(commands, commandString("br", beadCreateArgs(bead, dryRun)))
+		commands = append(commands, commandString("bd", beadCreateArgs(bead, dryRun)))
 	}
 	return commands
 }
@@ -272,10 +272,10 @@ func parseCreatedBeadID(output []byte) (string, error) {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(output, &parsed); err != nil {
-		return "", fmt.Errorf("parse br create JSON: %w", err)
+		return "", fmt.Errorf("parse bd create JSON: %w", err)
 	}
 	if strings.TrimSpace(parsed.ID) == "" {
-		return "", fmt.Errorf("br create JSON did not include id")
+		return "", fmt.Errorf("bd create JSON did not include id")
 	}
 	return strings.TrimSpace(parsed.ID), nil
 }

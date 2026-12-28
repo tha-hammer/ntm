@@ -158,12 +158,12 @@ func TestPhase4InvestigateForeachBeadsRoundRobinByDomain(t *testing.T) {
 	body := "Investigate <H_ID>: <TITLE>\n"
 	_, mock, executor := setupBrennerbotIntegration(t, body)
 
-	beadsResponse := `{"issues":[
+	beadsResponse := `[
 		{"id":"H-001","title":"hypo one","domain":"H-001","labels":["hypothesis"],"status":"active"},
 		{"id":"H-003","title":"hypo three","domain":"H-003","labels":["hypothesis"],"status":"active"},
 		{"id":"H-005","title":"hypo five","domain":"H-005","labels":["hypothesis"],"status":"active"},
 		{"id":"H-007","title":"hypo seven","domain":"H-007","labels":["hypothesis"],"status":"active"}
-	]}`
+	]`
 	executor.config.BeadQueryRunBr = func(_ context.Context, _ []string) ([]byte, error) {
 		return []byte(beadsResponse), nil
 	}
@@ -222,11 +222,11 @@ func TestPhase4DevilsAdvocateForeachBeadsByModelFamilyDifference(t *testing.T) {
 	body := "Devils-advocate <H_ID> authored by <AUTHOR>\n"
 	_, mock, executor := setupBrennerbotIntegration(t, body)
 
-	beadsResponse := `{"issues":[
+	beadsResponse := `[
 		{"id":"H-001","title":"hypo one","author_model":"cc","labels":["hypothesis"],"status":"active"},
 		{"id":"H-003","title":"hypo three","author_model":"cod","labels":["hypothesis"],"status":"active"},
 		{"id":"H-005","title":"hypo five","author_model":"gmi","labels":["hypothesis"],"status":"active"}
-	]}`
+	]`
 	executor.config.BeadQueryRunBr = func(_ context.Context, _ []string) ([]byte, error) {
 		return []byte(beadsResponse), nil
 	}

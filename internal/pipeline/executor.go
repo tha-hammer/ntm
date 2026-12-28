@@ -957,7 +957,7 @@ func (e *Executor) executeStepOnce(ctx context.Context, step *Step, workflow *Wo
 		return e.executeBranch(ctx, step, workflow)
 	}
 
-	// Dispatch structured br query steps.
+	// Dispatch structured bd query steps.
 	if step.BeadQuery != nil {
 		return e.executeBeadQuery(ctx, step, workflow)
 	}

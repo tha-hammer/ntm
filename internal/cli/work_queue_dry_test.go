@@ -659,7 +659,7 @@ func TestQueueDryIdeationJSONOutputContainsDryRunPreview(t *testing.T) {
 		t.Fatalf("MarshalIndent failed: %v", err)
 	}
 	got := string(data)
-	for _, want := range []string{`"dry_run": true`, `"command_preview"`, "br create --dry-run", `"guard"`, `"effectiveness"`} {
+	for _, want := range []string{`"dry_run": true`, `"command_preview"`, "bd create --dry-run", `"guard"`, `"effectiveness"`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("JSON missing %q\n%s", want, got)
 		}
@@ -673,7 +673,7 @@ func TestQueueDryIdeationMarkdownOutputContainsRoadmap(t *testing.T) {
 
 	got := queueDryMarkdown(report)
 
-	for _, want := range []string{"# Queue-Dry Diagnostic", "# Queue-Dry Ideation Dry Run", "queue-dry-ideation-dry-run", "Creation allowed: true", "Effectiveness generated candidates: 1", "br create --dry-run"} {
+	for _, want := range []string{"# Queue-Dry Diagnostic", "# Queue-Dry Ideation Dry Run", "queue-dry-ideation-dry-run", "Creation allowed: true", "Effectiveness generated candidates: 1", "bd create --dry-run"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("markdown missing %q\n%s", want, got)
 		}
@@ -686,7 +686,7 @@ func TestQueueDryIdeationDryRunCommandsDoNotMutate(t *testing.T) {
 		t.Fatalf("roadmap commands empty: %+v", got.Roadmap)
 	}
 	for _, command := range got.Roadmap.CommandPreview {
-		if !strings.Contains(command, "br create --dry-run") {
+		if !strings.Contains(command, "bd create --dry-run") {
 			t.Fatalf("command %q is not dry-run", command)
 		}
 	}

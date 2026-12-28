@@ -18,8 +18,8 @@ func TestRenderRoadmapJSONGoldenStable(t *testing.T) {
 		`"title": "Operator's adjacent follow-up"`,
 		`"priority": 1`,
 		`"overlap verdict: adjacent_follow_up"`,
-		`"br create --dry-run --title 'Operator'\"'\"'s adjacent follow-up'`,
-		`"br dep add --type 'related' '${BEAD_ID_ADJ}' 'bd-2mb03.5'"`,
+		`"bd create --dry-run --title 'Operator'\"'\"'s adjacent follow-up'`,
+		`"bd dep add --type 'related' '${BEAD_ID_ADJ}' 'bd-2mb03.5'"`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("JSON output missing %q\n%s", want, got)
@@ -77,10 +77,10 @@ func TestRenderRoadmapDependencyPreview(t *testing.T) {
 	if len(plan.DependencyPreview) != 2 {
 		t.Fatalf("dependency preview len=%d, want 2: %v", len(plan.DependencyPreview), plan.DependencyPreview)
 	}
-	if plan.DependencyPreview[0] != "br dep add --type 'parent-child' '${BEAD_ID_ADJ}' 'bd-e7xm1'" {
+	if plan.DependencyPreview[0] != "bd dep add --type 'parent-child' '${BEAD_ID_ADJ}' 'bd-e7xm1'" {
 		t.Fatalf("first dependency command=%q", plan.DependencyPreview[0])
 	}
-	if plan.DependencyPreview[1] != "br dep add --type 'related' '${BEAD_ID_ADJ}' 'bd-2mb03.5'" {
+	if plan.DependencyPreview[1] != "bd dep add --type 'related' '${BEAD_ID_ADJ}' 'bd-2mb03.5'" {
 		t.Fatalf("second dependency command=%q", plan.DependencyPreview[1])
 	}
 }

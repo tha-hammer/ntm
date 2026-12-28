@@ -54,7 +54,7 @@ func TestRunBeadCreationReportsPartialFailure(t *testing.T) {
 	plan := fixtureCreationPlan()
 	runner := recordingCreationRunner{
 		outputs: [][]byte{[]byte(`{"id":"bd-created-1"}`)},
-		errs:    []error{nil, errors.New("br create failed")},
+		errs:    []error{nil, errors.New("bd create failed")},
 	}
 
 	got := RunBeadCreation(context.Background(), plan, BeadCreationOptions{
@@ -99,7 +99,7 @@ func TestRunBeadCreationUsesOnlyBrCommandsAndSkipsDuplicates(t *testing.T) {
 		t.Fatalf("calls=%v, want one br create call for non-duplicate", runner.calls)
 	}
 	call := runner.calls[0]
-	if call.name != "br" || len(call.args) == 0 || call.args[0] != "create" {
+	if call.name != "bd" || len(call.args) == 0 || call.args[0] != "create" {
 		t.Fatalf("call=%+v, want br create", call)
 	}
 	for _, arg := range call.args {

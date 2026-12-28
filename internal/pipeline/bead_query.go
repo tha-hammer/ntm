@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// BeadQueryStep describes a first-class br query operation. It replaces
-// shell-piped br|jq command steps when a pipeline needs structured bead data.
+// BeadQueryStep describes a first-class bd query operation. It replaces
+// shell-piped bd|jq command steps when a pipeline needs structured bead data.
 type BeadQueryStep struct {
 	Label    StringOrList `yaml:"label,omitempty" toml:"label,omitempty" json:"label,omitempty"`
 	Status   string       `yaml:"status,omitempty" toml:"status,omitempty" json:"status,omitempty"`
@@ -22,7 +22,7 @@ type BeadQueryStep struct {
 	Filter   string       `yaml:"filter,omitempty" toml:"filter,omitempty" json:"filter,omitempty"`
 }
 
-// BeadRecord is the typed subset of `br list --json` issue fields that
+// BeadRecord is the typed subset of `bd list --json` issue fields that
 // pipeline authors commonly consume downstream.
 type BeadRecord struct {
 	ID          string   `json:"id"`
@@ -70,7 +70,7 @@ func (e *Executor) executeBeadQuery(ctx context.Context, step *Step, workflow *W
 		for i, a := range args {
 			sanitized[i] = SanitizeDescriptionForTerminal(a)
 		}
-		result.Output = dryRunOutput(step, "Would run br "+strings.Join(sanitized, " "))
+		result.Output = dryRunOutput(step, "Would run bd "+strings.Join(sanitized, " "))
 		result.FinishedAt = time.Now()
 		return result
 	}
@@ -90,8 +90,8 @@ func (e *Executor) executeBeadQuery(ctx context.Context, step *Step, workflow *W
 	if err != nil {
 		result.Status = StatusFailed
 		result.Error = stepRuntimeError(step, "bead_query", "bead_query",
-			fmt.Sprintf("br list failed: %v", err),
-			"verify br is installed and project_dir points at a Beads repo",
+			fmt.Sprintf("bd list failed: %v", err),
+			"verify bd is installed and project_dir points at a Beads repo",
 			err.Error())
 		result.FinishedAt = time.Now()
 		return result
@@ -101,8 +101,8 @@ func (e *Executor) executeBeadQuery(ctx context.Context, step *Step, workflow *W
 	if err != nil {
 		result.Status = StatusFailed
 		result.Error = stepRuntimeError(step, "bead_query", "bead_query",
-			fmt.Sprintf("failed to parse br output: %v", err),
-			"br list --json should emit an object with an issues array",
+			fmt.Sprintf("failed to parse bd output: %v", err),
+			"bd list --json should emit an array of issues",
 			err.Error())
 		result.FinishedAt = time.Now()
 		return result
@@ -123,7 +123,7 @@ func (e *Executor) executeBeadQuery(ctx context.Context, step *Step, workflow *W
 		result.Status = StatusFailed
 		result.Error = stepRuntimeError(step, "bead_query", "bead_query",
 			fmt.Sprintf("failed to encode bead records: %v", err),
-			"check for unsupported values in br output",
+			"check for unsupported values in bd output",
 			err.Error())
 		result.FinishedAt = time.Now()
 		return result
@@ -146,9 +146,9 @@ func (e *Executor) executeBeadQuery(ctx context.Context, step *Step, workflow *W
 
 // substituteBeadQueryFields resolves ${vars.X}, ${steps.X.output}, ${defaults.X},
 // and other supported namespaces inside every bead_query field that becomes a
-// br list argument or in-memory filter clause. Strict substitution surfaces
+// bd list argument or in-memory filter clause. Strict substitution surfaces
 // unresolvable references as an explicit error rather than silently sending
-// the literal "${vars.X}" to br, which would otherwise produce empty result
+// the literal "${vars.X}" to bd, which would otherwise produce empty result
 // sets without any diagnostic.
 func (e *Executor) substituteBeadQueryFields(in *BeadQueryStep) (BeadQueryStep, error) {
 	if in == nil {
@@ -247,16 +247,11 @@ func parseBeadQueryRecords(out []byte) ([]BeadRecord, error) {
 	if trimmed == "" {
 		return []BeadRecord{}, nil
 	}
-	var doc struct {
-		Issues []BeadRecord `json:"issues"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+	records := []BeadRecord{}
+	if err := json.Unmarshal([]byte(trimmed), &records); err != nil {
 		return nil, err
 	}
-	if doc.Issues == nil {
-		return []BeadRecord{}, nil
-	}
-	return doc.Issues, nil
+	return records, nil
 }
 
 func filterBeadRecords(records []BeadRecord, filter string) ([]BeadRecord, error) {

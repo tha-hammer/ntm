@@ -18,11 +18,11 @@ func TestCollectLocalEvidenceSuccess(t *testing.T) {
 	mustWriteCollectorFile(t, filepath.Join(dir, "tests", "artifacts", "closeout-proof.md"), []byte("proof"))
 
 	runner := fakeRunner{outputs: map[string][]byte{
-		"br ready --json --no-auto-flush --no-auto-import":                                                   []byte(`[{"id":"bd-ready","title":"Ready","status":"open","priority":1,"issue_type":"task","labels":["queue-dry"],"updated_at":"2026-05-09T00:00:00Z"}]`),
-		"br list --status open --limit 0 --json --no-auto-flush --no-auto-import":                            []byte(`[{"id":"bd-open","title":"Open","status":"open","priority":2,"issue_type":"task","labels":["ops"]}]`),
-		"br list --status in_progress --limit 0 --json --no-auto-flush --no-auto-import":                     []byte(`[{"id":"bd-progress","title":"Progress","status":"in_progress","priority":1,"issue_type":"task","labels":["ops"]}]`),
-		"br list --status closed --all --limit 80 --sort updated_at --json --no-auto-flush --no-auto-import": []byte(`[{"id":"bd-2mb03.5","title":"Queue dry operator autopilot","description":"closed family","status":"closed","priority":1,"issue_type":"task","labels":["queue-dry"],"closed_at":"2026-05-08T00:00:00Z"}]`),
-		"bv --robot-triage": []byte(`{"triage":{"quick_ref":{"open_count":3,"actionable_count":1,"blocked_count":1,"in_progress_count":1,"top_picks":[{"id":"bd-ready"}]},"recommendations":[],"project_health":{"graph":{"node_count":3,"edge_count":2,"density":0.5,"has_cycles":false,"phase2_ready":true}}}}`),
+		"bd ready --limit 0 --json":                                           []byte(`[{"id":"bd-ready","title":"Ready","status":"open","priority":1,"issue_type":"task","labels":["queue-dry"],"updated_at":"2026-05-09T00:00:00Z"}]`),
+		"bd list --status open --limit 0 --json":                              []byte(`[{"id":"bd-open","title":"Open","status":"open","priority":2,"issue_type":"task","labels":["ops"]}]`),
+		"bd list --status in_progress --limit 0 --json":                       []byte(`[{"id":"bd-progress","title":"Progress","status":"in_progress","priority":1,"issue_type":"task","labels":["ops"]}]`),
+		"bd list --status closed --all --limit 80 --sort updated --json":      []byte(`[{"id":"bd-2mb03.5","title":"Queue dry operator autopilot","description":"closed family","status":"closed","priority":1,"issue_type":"task","labels":["queue-dry"],"closed_at":"2026-05-08T00:00:00Z"}]`),
+		"bv --robot-triage":                                                   []byte(`{"triage":{"quick_ref":{"open_count":3,"actionable_count":1,"blocked_count":1,"in_progress_count":1,"top_picks":[{"id":"bd-ready"}]},"recommendations":[],"project_health":{"graph":{"node_count":3,"edge_count":2,"density":0.5,"has_cycles":false,"phase2_ready":true}}}}`),
 		"git log -n 8 --name-only --pretty=format:__NTM_COMMIT__%x00%H%x00%s": []byte("__NTM_COMMIT__\x00abc123\x00subject one\ninternal/a.go\ninternal/b.go\n"),
 	}}
 
@@ -49,10 +49,10 @@ func TestCollectLocalEvidenceSuccess(t *testing.T) {
 
 func TestCollectBRUsesNewestClosedWorkForOverlap(t *testing.T) {
 	runner := fakeRunner{outputs: map[string][]byte{
-		"br ready --json --no-auto-flush --no-auto-import":                               []byte(`[]`),
-		"br list --status open --limit 0 --json --no-auto-flush --no-auto-import":        []byte(`[]`),
-		"br list --status in_progress --limit 0 --json --no-auto-flush --no-auto-import": []byte(`[]`),
-		"br list --status closed --all --limit 80 --sort updated_at --json --no-auto-flush --no-auto-import": []byte(`[{
+		"bd ready --limit 0 --json":                     []byte(`[]`),
+		"bd list --status open --limit 0 --json":        []byte(`[]`),
+		"bd list --status in_progress --limit 0 --json": []byte(`[]`),
+		"bd list --status closed --all --limit 80 --sort updated --json": []byte(`[{
 			"id":"bd-e7xm1",
 			"title":"Idea Wizard: queue-dry ideation pipeline vNext",
 			"description":"duplicate-aware ranking, dry-run roadmap rendering, novelty guard, gated bead creation, docs, and effectiveness feedback loop are complete",
@@ -87,7 +87,7 @@ func TestCollectBRUsesNewestClosedWorkForOverlap(t *testing.T) {
 
 func TestCollectLocalEvidenceRecordsMissingTool(t *testing.T) {
 	runner := fakeRunner{err: map[string]error{
-		"br ready --json --no-auto-flush --no-auto-import": errors.New("br not found"),
+		"bd ready --limit 0 --json": errors.New("bd not found"),
 	}}
 	snapshot := Collector{Runner: runner}.Collect(context.Background(), CollectorOptions{ProjectDir: t.TempDir(), GitCommitLimit: 1, SupportBundleLimit: 1})
 	if !hasDegradedSource(snapshot, "br:ready") {
@@ -111,7 +111,7 @@ func TestCollectBVTimeoutBecomesDegradedSource(t *testing.T) {
 
 func TestCollectBRMalformedJSONBecomesDegradedSource(t *testing.T) {
 	runner := fakeRunner{outputs: map[string][]byte{
-		"br ready --json --no-auto-flush --no-auto-import": []byte(`[`),
+		"bd ready --limit 0 --json": []byte(`[`),
 	}}
 	snapshot := NewIdeaEvidenceSnapshot(t.TempDir())
 	Collector{Runner: runner}.CollectBR(context.Background(), &snapshot, CollectorOptions{ProjectDir: snapshot.Project})
@@ -146,14 +146,14 @@ func TestCollectGitUnavailableIsOptionalDegradedSource(t *testing.T) {
 }
 
 func TestCollectBRDoesNotMutateIssuesJSONL(t *testing.T) {
-	if _, err := exec.LookPath("br"); err != nil {
-		t.Skip("br not installed")
+	if _, err := exec.LookPath("bd"); err != nil {
+		t.Skip("bd not installed")
 	}
 	dir := t.TempDir()
 	runCollectorCommand(t, dir, "git", "init", "-q")
-	runCollectorCommand(t, dir, "br", "init", "--prefix", "bd")
-	runCollectorCommand(t, dir, "br", "create", "--title", "Ready one", "--type", "task", "--priority", "1")
-	runCollectorCommand(t, dir, "br", "sync", "--flush-only")
+	runCollectorCommand(t, dir, "bd", "init", "--prefix", "bd", "--non-interactive", "--quiet", "--skip-agents", "--skip-hooks")
+	runCollectorCommand(t, dir, "bd", "create", "--title", "Ready one", "--type", "task", "--priority", "1")
+	runCollectorCommand(t, dir, "bd", "export", "-o", ".beads/issues.jsonl")
 
 	issuesPath := filepath.Join(dir, ".beads", "issues.jsonl")
 	before := mustReadCollectorFile(t, issuesPath)

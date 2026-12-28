@@ -154,7 +154,7 @@ func (m *SideEffectManifest) collectStep(step Step, ctx sideEffectContext) {
 			entry.Target = "branch predicate"
 		}))
 	case step.BeadQuery != nil:
-		m.add(stepSideEffect(step, ctx, sideEffectKindBeadQuery, "Run structured br query", nil))
+		m.add(stepSideEffect(step, ctx, sideEffectKindBeadQuery, "Run structured bd query", nil))
 	case step.MailSend != nil:
 		send := step.MailSend
 		m.add(stepSideEffect(step, ctx, sideEffectKindAgentMailSend, "Send Agent Mail message", func(entry *SideEffectEntry) {
