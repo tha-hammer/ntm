@@ -105,6 +105,12 @@ func (c *Client) RegisterAgent(ctx context.Context, opts RegisterAgentOptions) (
 	return &agent, nil
 }
 
+// CreateIdentityTimeout is the time one create_agent_identity call may take.
+// The server commits the identity to its archive before it answers, which took
+// up to about 5.5s on 2026-12-30. Keep it under DefaultTimeout so that a slow
+// server is reported as ErrTimeout. Tests shorten it.
+var CreateIdentityTimeout = 9 * time.Second
+
 // CreateAgentIdentity creates a new unique agent identity.
 func (c *Client) CreateAgentIdentity(ctx context.Context, opts RegisterAgentOptions) (*Agent, error) {
 	args := map[string]interface{}{
@@ -119,7 +125,7 @@ func (c *Client) CreateAgentIdentity(ctx context.Context, opts RegisterAgentOpti
 		args["task_description"] = opts.TaskDescription
 	}
 
-	result, err := c.callToolWithBusyRetry(ctx, "create_agent_identity", args, 3*time.Second, 3)
+	result, err := c.callToolWithBusyRetry(ctx, "create_agent_identity", args, CreateIdentityTimeout, 3)
 	if err != nil {
 		return nil, err
 	}

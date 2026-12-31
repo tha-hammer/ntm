@@ -17,6 +17,7 @@ import (
 	"time"
 
 	agentpkg "github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/cm"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
@@ -1629,5 +1630,94 @@ func TestAgentWorkDir_FallbackAndNamedWorktree(t *testing.T) {
 	}
 	if got := agentWorkDir(main, true, nil, agent, ""); got != main {
 		t.Fatalf("no lookup: agentWorkDir = %q, want %q", got, main)
+	}
+}
+
+// newCreateOnlyAgentMail answers health_check and ensure_project, and counts
+// create_agent_identity calls. create decides what each of those gets.
+func newCreateOnlyAgentMail(t *testing.T, create func(w http.ResponseWriter, r *http.Request)) *atomic.Int32 {
+	t.Helper()
+	creates := new(atomic.Int32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if rpc.Params.Name == "create_agent_identity" {
+			creates.Add(1)
+			create(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"id":1,"status":"ok"}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	saved := cfg
+	t.Cleanup(func() { cfg = saved })
+	cfg = config.Default()
+	cfg.AgentMail.Enabled = true
+	cfg.AgentMail.URL = server.URL + "/mcp/"
+	cfg.AgentMail.Token = ""
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	return creates
+}
+
+// spawn registers each pane before launch and again afterwards. After a
+// timed-out create the server may still save the identity, so the later passes
+// must not create another one (bd-019oo).
+func TestSpawnDoesNotCreateAgainAfterATimedOutCreate(t *testing.T) {
+	release := make(chan struct{})
+	creates := newCreateOnlyAgentMail(t, func(_ http.ResponseWriter, r *http.Request) {
+		select { // hang until ntm gives up
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	// Cleanups run last first: this frees the handler before server.Close waits for it.
+	t.Cleanup(func() { close(release) })
+	savedTimeout := agentmail.CreateIdentityTimeout
+	t.Cleanup(func() { agentmail.CreateIdentityTimeout = savedTimeout })
+	agentmail.CreateIdentityTimeout = 100 * time.Millisecond
+
+	dir := t.TempDir()
+	const session = "slow-mail"
+	first := spawnedAgentInfo{paneIndex: 1, paneID: "%901", paneTitle: "slow-mail__cc_1", agentType: "cc"}
+	second := spawnedAgentInfo{paneIndex: 2, paneID: "%902", paneTitle: "slow-mail__cc_2", agentType: "cc"}
+
+	if name := resolvePaneAgentMailName(dir, session, nil, first); name != "" {
+		t.Fatalf("name before launch = %q, want none", name)
+	}
+	// Non-JSON spawn runs the whole-session pass twice.
+	for pass := 1; pass <= 2; pass++ {
+		status := registerSpawnedAgents(dir, session, []spawnedAgentInfo{first, second})
+		if status == nil || status.AgentsFailed != 2 || status.AgentsRegistered != 0 {
+			t.Fatalf("pass %d status = %+v, want 2 failed and 0 registered", pass, status)
+		}
+	}
+	if got := creates.Load(); got != 2 {
+		t.Fatalf("create_agent_identity calls = %d, want one for each pane (2)", got)
+	}
+}
+
+// Only an unknown outcome is remembered. A create that came back with another
+// error is tried again by a later pass.
+func TestSpawnCreatesAgainAfterARefusedCreate(t *testing.T) {
+	creates := newCreateOnlyAgentMail(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"refused"}}`)
+	})
+	dir := t.TempDir()
+	pane := spawnedAgentInfo{paneIndex: 1, paneID: "%903", paneTitle: "refused__cc_1", agentType: "cc"}
+
+	resolvePaneAgentMailName(dir, "refused", nil, pane)
+	registerSpawnedAgents(dir, "refused", []spawnedAgentInfo{pane})
+
+	if got := creates.Load(); got != 2 {
+		t.Fatalf("create_agent_identity calls = %d, want 2", got)
 	}
 }

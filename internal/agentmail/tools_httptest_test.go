@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1955,3 +1956,41 @@ func TestSnoozeMessage_ToolErrorKeepsAgentMailText(t *testing.T) {
 		}
 	}
 }
+
+// TestCreateAgentIdentityAllowsASlowSave pins the time one create call may
+// take. The server took up to about 5.5s to save an identity on 2026-12-30.
+// The limit must also end before the HTTP client's own timeout, so that a slow
+// server is reported as ErrTimeout rather than ErrServerUnavailable.
+func TestCreateAgentIdentityAllowsASlowSave(t *testing.T) {
+	t.Parallel()
+
+	var budget time.Duration
+	transport := deadlineRecorder(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok {
+			t.Error("create request has no deadline")
+		}
+		budget = time.Until(deadline)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"id":7,"name":"BlueLake"}}`)),
+		}, nil
+	})
+
+	c := NewClient(WithHTTPClient(&http.Client{Transport: transport, Timeout: DefaultTimeout}))
+	if _, err := c.CreateAgentIdentity(context.Background(), RegisterAgentOptions{
+		ProjectKey: "/test",
+		Program:    "claude-code",
+		Model:      "opus",
+	}); err != nil {
+		t.Fatalf("CreateAgentIdentity: %v", err)
+	}
+	if budget < 8*time.Second || budget > DefaultTimeout-500*time.Millisecond {
+		t.Fatalf("create request budget = %v, want between 8s and %v", budget, DefaultTimeout-500*time.Millisecond)
+	}
+}
+
+type deadlineRecorder func(*http.Request) (*http.Response, error)
+
+func (f deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

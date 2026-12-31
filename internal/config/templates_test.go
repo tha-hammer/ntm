@@ -629,3 +629,79 @@ func TestCodexCommandNoHookTrustBypass(t *testing.T) {
 		}
 	})
 }
+
+// TestDefaultCodexCommandFlags pins the whole flag list of the default Codex
+// command. codex-cli rejects an unknown -c key and exits, so a stale option
+// stops every new Codex pane from starting (bd-dj8tz).
+func TestDefaultCodexCommandFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		vars AgentTemplateVars
+		want string
+	}{
+		{
+			name: "defaults",
+			vars: AgentTemplateVars{},
+			want: `codex --dangerously-bypass-approvals-and-sandbox -m 'gpt-6.1-sol' -c model_reasoning_effort='medium' --search`,
+		},
+		{
+			name: "model and effort",
+			vars: AgentTemplateVars{Model: "gpt-5.3-codex", ReasoningEffort: "low"},
+			want: `codex --dangerously-bypass-approvals-and-sandbox -m 'gpt-5.3-codex' -c model_reasoning_effort='low' --search`,
+		},
+		{
+			name: "system prompt",
+			vars: AgentTemplateVars{SystemPromptFile: "/tmp/prompt.txt"},
+			want: `CODEX_SYSTEM_PROMPT="$(cat '/tmp/prompt.txt')" codex --dangerously-bypass-approvals-and-sandbox -m 'gpt-6.1-sol' -c model_reasoning_effort='medium' --search`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := GenerateAgentCommand(DefaultAgentTemplates().Codex, tt.vars)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// The CARGO_BUILD_JOBS and memory-limit prefix depend on the host.
+			start := strings.Index(got, "CODEX_SYSTEM_PROMPT=")
+			if start < 0 {
+				start = strings.Index(got, "codex ")
+			}
+			if start < 0 {
+				t.Fatalf("no codex invocation in %q", got)
+			}
+			if got[start:] != tt.want {
+				t.Errorf("codex invocation\n got: %s\nwant: %s", got[start:], tt.want)
+			}
+		})
+	}
+}
+
+// TestCodexCommandConfigKeys: whatever the model, effort or prompt, the default
+// Codex command sets no -c key besides model_reasoning_effort. (bd-dj8tz)
+func TestCodexCommandConfigKeys(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		vars := AgentTemplateVars{
+			Model:           rapid.StringMatching(`[a-z0-9.-]{0,20}`).Draw(rt, "model"),
+			ReasoningEffort: rapid.SampledFrom([]string{"", "low", "medium", "high"}).Draw(rt, "effort"),
+		}
+		if rapid.Bool().Draw(rt, "prompt") {
+			vars.SystemPromptFile = "/tmp/prompt.txt"
+		}
+		cmd, err := GenerateAgentCommand(DefaultAgentTemplates().Codex, vars)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		var keys []string
+		fields := strings.Fields(cmd)
+		for i, field := range fields {
+			if field == "-c" && i+1 < len(fields) {
+				key, _, _ := strings.Cut(fields[i+1], "=")
+				keys = append(keys, key)
+			}
+		}
+		if len(keys) != 1 || keys[0] != "model_reasoning_effort" {
+			rt.Fatalf("Codex -c keys = %v in %s", keys, cmd)
+		}
+	})
+}

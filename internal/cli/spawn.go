@@ -3229,6 +3229,12 @@ func resolvePaneAgentMailName(projectDir, session string, registry *agentmail.Se
 	return strings.TrimSpace(status.AgentMap[fmt.Sprintf("%d", pane.paneIndex)])
 }
 
+// unconfirmedIdentities holds the panes whose create_agent_identity call timed
+// out. The server can finish such a call after ntm stops waiting, so a second
+// create would leave an orphan identity. spawn registers a pane more than once
+// (before launch and again after), which is why this outlives one call.
+var unconfirmedIdentities sync.Map // "<project dir>\x00<pane ID>" -> struct{}
+
 // registerSpawnedAgents registers each spawned agent with Agent Mail and returns status.
 // This function implements graceful degradation - Agent Mail unavailability does not
 // cause spawn to fail. Returns nil if Agent Mail is not available or disabled.
@@ -3311,6 +3317,12 @@ func registerSpawnedAgents(workingDir, sessionName string, agents []spawnedAgent
 			continue
 		}
 
+		createKey := workingDir + "\x00" + agent.paneID
+		if _, unconfirmed := unconfirmedIdentities.Load(createKey); unconfirmed {
+			status.AgentsFailed++
+			continue
+		}
+
 		// Map agent type to program name
 		program := agentTypeToProgram(agent.agentType)
 		model := agent.resolvedModel
@@ -3358,6 +3370,9 @@ func registerSpawnedAgents(workingDir, sessionName string, agents []spawnedAgent
 				}
 			}
 			if err != nil {
+				if agentmail.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
+					unconfirmedIdentities.Store(createKey, struct{}{})
+				}
 				status.AgentsFailed++
 				if !IsJSONOutput() {
 					output.PrintWarningf("Agent Mail registration failed for pane %d: %v", agent.paneIndex, err)
