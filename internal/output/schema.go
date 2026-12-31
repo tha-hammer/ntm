@@ -79,7 +79,7 @@ type PaneResponse struct {
 	Width               int     `json:"width,omitempty"`
 	Height              int     `json:"height,omitempty"`
 	Command             string  `json:"command,omitempty"`
-	Status              string  `json:"status,omitempty"`          // idle, working, error
+	Status              string  `json:"status,omitempty"`          // spawn: running, exited, unknown
 	PromptDelayMs       int64   `json:"prompt_delay_ms,omitempty"` // Stagger delay in milliseconds
 	ContextTokens       int     `json:"context_tokens,omitempty"`
 	ContextLimit        int     `json:"context_limit,omitempty"`

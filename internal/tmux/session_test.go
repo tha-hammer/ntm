@@ -2068,3 +2068,81 @@ func waitForClients(t *testing.T, n int) []ClientActivity {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+// bd-405pc: a real shell reports how a tracked launch went.
+func TestTrackLaunch_ReportsState(t *testing.T) {
+	skipIfNoTmux(t)
+	socketDir, err := os.MkdirTemp("/tmp", "ntmtx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMUX_TMPDIR", socketDir)
+	t.Setenv("TMUX", "")
+	if _, err := DefaultClient.Run("new-session", "-d", "-s", "launch", "-x", "200", "-y", "50", "/bin/sh"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = DefaultClient.Run("kill-server")
+		_ = os.RemoveAll(socketDir)
+	})
+
+	tests := []struct {
+		name, command string
+		want          LaunchState
+	}{
+		{"stays up", "cd /tmp && cat", LaunchRunning},
+		{"exits with an error", "cd /tmp && sh -c 'exit 2'", LaunchExited},
+		{"exits cleanly", "cd /tmp && true", LaunchExited},
+		{"command not found", "cd /tmp && no-such-agent-405pc", LaunchExited},
+		{"folder is missing", "cd /no-such-folder-405pc && cat", LaunchExited},
+		{"environment and wrapper", "cd /tmp && A='b c' env sh -c 'exit 1'", LaunchExited},
+		{"trailing semicolon", "cd /tmp && true; ", LaunchExited},
+		{"trailing comment", "cd /tmp && true # note", LaunchExited},
+		{"trailing ampersand", "cd /tmp && true &", LaunchExited},
+		{"exec closes the pane", "cd /tmp && exec true", LaunchExited},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pane, err := DefaultClient.Run("split-window", "-d", "-t", "launch", "-P", "-F", "#{pane_id}", "/bin/sh")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pane = strings.TrimSpace(pane)
+			t.Cleanup(func() { _ = KillPane(pane) })
+			// What an earlier launch reported must not be read as this one's.
+			if _, err := DefaultClient.Run("set-option", "-p", "-t", pane, "@ntm_launch", "exited"); err != nil {
+				t.Fatal(err)
+			}
+			line, err := TrackLaunch(pane, tt.command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := GetLaunchState(pane); got != LaunchUnknown {
+				t.Fatalf("state before the launch = %s, want unknown", got)
+			}
+			if err := SendKeys(pane, line, true); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for GetLaunchState(pane) != tt.want && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got := GetLaunchState(pane); got != tt.want {
+				t.Fatalf("state = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// bd-405pc: when tmux can't answer, the state is unknown, not exited.
+func TestTrackLaunch_TmuxErrors(t *testing.T) {
+	skipIfNoTmux(t)
+	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	t.Setenv("TMUX", "")
+	if got := GetLaunchState("%1"); got != LaunchUnknown {
+		t.Errorf("state with no server = %s, want unknown", got)
+	}
+	if line, err := TrackLaunch("%1", "cat"); err == nil {
+		t.Errorf("TrackLaunch with no server = %q, want an error", line)
+	}
+}

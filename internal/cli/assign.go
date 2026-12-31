@@ -850,6 +850,10 @@ type AssignCommandOptions struct {
 	Timeout         time.Duration
 	ReserveFiles    bool // Reserve file paths via Agent Mail before assignment
 
+	// SkipPane, if set, reports the panes to give no work, such as those whose
+	// agent exited at launch. It is asked again right before each send.
+	SkipPane func(paneID string) bool
+
 	// Direct pane assignment options
 	Pane       int    // Direct pane assignment (-1 = disabled)
 	Force      bool   // Force assignment even if pane busy
@@ -1599,7 +1603,7 @@ func getAssignOutputEnhanced(opts *AssignCommandOptions) (*AssignOutputEnhanced,
 
 	for _, pane := range panes {
 		at := agentTypeForPane(pane)
-		if at == "user" || at == "unknown" {
+		if at == "user" || at == "unknown" || (opts.SkipPane != nil && opts.SkipPane(pane.ID)) {
 			continue
 		}
 
@@ -2625,6 +2629,13 @@ func executeAssignmentsEnhanced(session string, out *AssignOutputEnhanced, opts 
 		if !ok {
 			if !opts.Quiet {
 				fmt.Printf("  ✗ Failed to assign %s to pane %d: pane not found\n", item.BeadID, item.Pane)
+			}
+			failCount++
+			continue
+		}
+		if opts.SkipPane != nil && opts.SkipPane(paneID) {
+			if !opts.Quiet {
+				fmt.Printf("  ✗ Failed to assign %s to pane %d: its agent has exited\n", item.BeadID, item.Pane)
 			}
 			failCount++
 			continue

@@ -24,15 +24,15 @@ func TestCLISpawnSendAndStatus(t *testing.T) {
 
 	logger := testutil.NewTestLogger(t, t.TempDir())
 
-	// Use a temp config that stubs agent binaries to /bin/true to avoid external dependencies.
+	// Use a temp config that stubs agent binaries to /bin/cat, which stays up, to avoid external dependencies.
 	projectsBase := t.TempDir()
 	configPath := filepath.Join(t.TempDir(), "config.toml")
 	configContents := fmt.Sprintf(`projects_base = "%s"
 
 [agents]
-claude = "/bin/true"
-codex = "/bin/true"
-gemini = "/bin/true"
+claude = "/bin/cat"
+codex = "/bin/cat"
+gemini = "/bin/cat"
 `, projectsBase)
 	if err := os.WriteFile(configPath, []byte(configContents), 0644); err != nil {
 		t.Fatalf("failed to write temp config: %v", err)
@@ -111,9 +111,9 @@ func TestCLIAddCommand(t *testing.T) {
 	configContents := fmt.Sprintf(`projects_base = "%s"
 
 [agents]
-claude = "/bin/true"
-codex = "/bin/true"
-gemini = "/bin/true"
+claude = "/bin/cat"
+codex = "/bin/cat"
+gemini = "/bin/cat"
 `, projectsBase)
 	if err := os.WriteFile(configPath, []byte(configContents), 0644); err != nil {
 		t.Fatalf("failed to write temp config: %v", err)
@@ -175,9 +175,9 @@ func TestCLIKillCommand(t *testing.T) {
 	configContents := fmt.Sprintf(`projects_base = "%s"
 
 [agents]
-claude = "/bin/true"
-codex = "/bin/true"
-gemini = "/bin/true"
+claude = "/bin/cat"
+codex = "/bin/cat"
+gemini = "/bin/cat"
 `, projectsBase)
 	if err := os.WriteFile(configPath, []byte(configContents), 0644); err != nil {
 		t.Fatalf("failed to write temp config: %v", err)

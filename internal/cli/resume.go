@@ -349,9 +349,14 @@ func spawnWithHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff
 		NoHooks:            true,
 	}
 
-	if err := spawnSessionLogic(opts); err != nil {
-		slog.Error("spawn failed", "session", sessionName, "error", err)
-		return fmt.Errorf("spawn failed: %w", err)
+	// If only some agents exited, the others still need the handoff.
+	spawnErr := spawnSessionLogic(opts)
+	if spawnErr != nil {
+		slog.Error("spawn failed", "session", sessionName, "error", spawnErr)
+		spawnErr = fmt.Errorf("spawn failed: %w", spawnErr)
+		if !errors.Is(spawnErr, errAgentExited) {
+			return spawnErr
+		}
 	}
 
 	// Wait briefly for panes to initialize
@@ -366,7 +371,7 @@ func spawnWithHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff
 	var paneIDs []string
 	sentCount := 0
 	for _, pane := range panes {
-		if pane.Type != tmux.AgentUser {
+		if pane.Type != tmux.AgentUser && tmux.GetLaunchState(pane.ID) != tmux.LaunchExited {
 			// Send context to agent panes
 			if err := sendPromptWithDoubleEnter(pane.ID, contextText); err != nil {
 				slog.Warn("failed to send context to pane", "pane", pane.ID, "error", err)
@@ -384,8 +389,8 @@ func spawnWithHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff
 	)
 
 	if jsonFormat {
-		return outputResumeJSON(cmd, &ResumeResult{
-			Success: true,
+		result := &ResumeResult{
+			Success: spawnErr == nil,
 			Action:  "spawn",
 			Handoff: info,
 			SpawnInfo: &ResumeSpawnInfo{
@@ -393,7 +398,11 @@ func spawnWithHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff
 				PaneCount: sentCount,
 				PaneIDs:   paneIDs,
 			},
-		})
+		}
+		if spawnErr != nil {
+			result.Error = spawnErr.Error()
+		}
+		return outputResumeJSON(cmd, result)
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Spawned session %q with %d agents and handoff context\n", sessionName, sentCount)
@@ -401,7 +410,7 @@ func spawnWithHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff
 	fmt.Fprintf(cmd.OutOrStdout(), "  Goal: %s\n", truncateForDisplay(h.Goal, 60))
 	fmt.Fprintf(cmd.OutOrStdout(), "  Now: %s\n", truncateForDisplay(h.Now, 60))
 
-	return nil
+	return spawnErr
 }
 
 func injectHandoff(cmd *cobra.Command, sessionName string, h *handoff.Handoff,

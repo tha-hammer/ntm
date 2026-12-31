@@ -108,7 +108,7 @@ func TestCollectReadyAgentPanesUsesParsedPaneType(t *testing.T) {
 		"%3": "codex> ",
 	}
 
-	ready, totalAgents := collectReadyAgentPanes(panes, func(id string) (string, error) {
+	ready, totalAgents := collectReadyAgentPanes(panes, func(string) bool { return false }, func(id string) (string, error) {
 		return outputs[id], nil
 	})
 

@@ -1365,6 +1365,58 @@ func BuildPaneCommand(projectDir, agentCommand string) (string, error) {
 	return fmt.Sprintf("cd %s && %s", ShellQuote(projectDir), safeCommand), nil
 }
 
+// LaunchState is what a pane's shell has reported about the command line built
+// by TrackLaunch.
+type LaunchState string
+
+const (
+	LaunchUnknown LaunchState = "unknown" // the shell hasn't reached the command, or tmux can't say
+	LaunchRunning LaunchState = "running" // the command started and hasn't returned
+	LaunchExited  LaunchState = "exited"  // the command returned, or the pane has closed
+)
+
+// TrackLaunch returns cmd as a command line that records in the pane's
+// @ntm_launch option when it starts and when it returns, and clears what an
+// earlier launch left there. The shell itself reports, so this holds for any
+// agent or wrapper, and for one that exits too fast to be seen running.
+//
+// The option describes only the launch it was made for. Commands that relaunch
+// an agent another way, such as ntm respawn and the session monitor, don't
+// update it, so a later reader can find an old "exited" on a healthy pane.
+func TrackLaunch(paneID, cmd string) (string, error) {
+	if err := DefaultClient.RunSilent("set-option", "-p", "-t", paneID, "@ntm_launch", string(LaunchUnknown)); err != nil {
+		return "", err
+	}
+	tmuxPath := "tmux"
+	if DefaultClient.Remote == "" {
+		tmuxPath = ShellQuote(BinaryPath())
+	}
+	report := func(state LaunchState) string {
+		return fmt.Sprintf("%s set-option -p -t %s @ntm_launch %s", tmuxPath, ShellQuote(paneID), state)
+	}
+	// eval keeps a ";", "&" or "#" at the end of cmd from breaking or hiding
+	// the second report.
+	return report(LaunchRunning) + "; eval " + ShellQuote(cmd) + "; " + report(LaunchExited), nil
+}
+
+// GetLaunchState reads what TrackLaunch's command line last reported.
+func GetLaunchState(paneID string) LaunchState {
+	// For a pane that has closed, tmux succeeds and prints empty fields.
+	out, err := DefaultClient.Run("display-message", "-p", "-t", paneID, "#{pane_id} #{pane_dead} #{@ntm_launch}")
+	if err != nil {
+		return LaunchUnknown
+	}
+	fields := strings.Fields(out)
+	switch {
+	case len(fields) == 0, fields[0] != paneID, len(fields) > 1 && fields[1] == "1":
+		return LaunchExited
+	case len(fields) == 3 && (fields[2] == string(LaunchRunning) || fields[2] == string(LaunchExited)):
+		return LaunchState(fields[2])
+	default:
+		return LaunchUnknown
+	}
+}
+
 // AttachOrSwitch attaches to a session or switches if already in tmux
 func (c *Client) AttachOrSwitch(session string) error {
 	if c.Remote == "" {

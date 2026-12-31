@@ -246,15 +246,16 @@ func filterEnv(env []string, prefix string) []string {
 }
 
 // CreateNTMConfig creates a temporary NTM config file pointing to the given project directory.
+// Its agents are cat: ntm spawn fails for an agent that exits at once.
 func CreateNTMConfig(t *testing.T, projectDir string, logger *TestLogger) string {
 	t.Helper()
 	configContent := fmt.Sprintf(`
 projects_base = %q
 
 [agents]
-claude = "echo claude"
-codex = "echo codex"
-gemini = "echo gemini"
+claude = "cat"
+codex = "cat"
+gemini = "cat"
 `, filepath.Dir(projectDir))
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")

@@ -1614,6 +1614,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 	auditSessionCreated := false
 	auditPanesAdded := 0
 	auditAgentsLaunched := 0
+	auditAgentsExited := 0
 	_ = audit.LogEvent(opts.Session, audit.EventTypeSpawn, audit.ActorUser, "session.spawn", map[string]interface{}{
 		"phase":              "start",
 		"session":            opts.Session,
@@ -1636,6 +1637,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			"session_created": auditSessionCreated,
 			"panes_added":     auditPanesAdded,
 			"agents_launched": auditAgentsLaunched,
+			"agents_exited":   auditAgentsExited,
 			"success":         err == nil,
 			"duration_ms":     time.Since(auditStart).Milliseconds(),
 			"working_dir":     dir,
@@ -1934,8 +1936,24 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		personaPromptSource string
 		command             string
 		promptDelay         time.Duration // Stagger delay before prompt delivery
+		launch              tmux.LaunchState
 	}
 	var launchedAgents []launchedAgent
+
+	// launchState reads how the launch in a pane went. An exit, once seen, is
+	// final: that agent's prompts are withheld, so relaunching it doesn't make
+	// it an agent that started. The prompt goroutines use this too.
+	var exitSeen sync.Map
+	launchState := func(paneID string) tmux.LaunchState {
+		if _, seen := exitSeen.Load(paneID); seen {
+			return tmux.LaunchExited
+		}
+		state := tmux.GetLaunchState(paneID)
+		if state == tmux.LaunchExited {
+			exitSeen.Store(paneID, true)
+		}
+		return state
+	}
 
 	// Lazily-loaded Agent Mail session registry. Used to resolve each pane's
 	// Agent Mail identity *before* launch so the name can be threaded into the
@@ -2354,14 +2372,12 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		// that is the key the agent was registered under with Agent Mail.
 		installStopHookIfActive(cfg, agent.Type, workingDir, dir, codexNotices)
 
+		cmd, err = tmux.TrackLaunch(pane.ID, cmd)
+		if err != nil {
+			return outputError(fmt.Errorf("preparing to launch %s agent: %w", agent.Type, err))
+		}
 		if err := tmux.SendKeys(pane.ID, cmd, true); err != nil {
 			return outputError(fmt.Errorf("launching %s agent: %w", agent.Type, err))
-		}
-		if rateLimitTracker != nil && agent.Type == AgentTypeCodex {
-			rateLimitTracker.RecordSuccess("openai")
-			if err := rateLimitTracker.SaveToDir(dir); err != nil && !IsJSONOutput() {
-				output.PrintWarningf("Failed to persist rate limit history: %v", err)
-			}
 		}
 
 		// Parallelize post-launch setup and prompt delivery
@@ -2382,6 +2398,20 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 
 		go func(paneID, paneTitle string, idx int, agentType AgentType, agent FlatAgent, panePrompt string, hasPrompt bool, agentMailName string) {
 			defer setupWg.Done()
+
+			// Type nothing until the agent has stayed up for a moment, or the
+			// text would go to the shell an exited agent leaves behind. An
+			// unknown state still gets its prompts, as in #158.
+			paneLaunch := func() tmux.LaunchState { return launchState(paneID) }
+			if waitForAgentLaunch(paneLaunch, agentLaunchTimeout, agentLaunchSettle) == tmux.LaunchExited {
+				return // reported once every pane's setup has finished
+			}
+			sendPrompt := func(prompt string) error {
+				if paneLaunch() == tmux.LaunchExited {
+					return errAgentExited
+				}
+				return sendPromptWithDoubleEnterForAgent(paneID, prompt, tmux.AgentType(agentType))
+			}
 
 			// Gemini post-spawn setup: auto-select Pro model
 			if agentType == AgentTypeGemini && cfg.GeminiSetup.AutoSelectProModel {
@@ -2412,7 +2442,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			if agentMailName != "" {
 				firstPrompt := fmt.Sprintf("register with agent mail. use %s for your name", agentMailName)
 				time.Sleep(150 * time.Millisecond)
-				if err := sendPromptWithDoubleEnterForAgent(paneID, firstPrompt, tmux.AgentType(agentType)); err != nil && !IsJSONOutput() {
+				if err := sendPrompt(firstPrompt); err != nil && !IsJSONOutput() {
 					fmt.Printf("⚠ Warning: failed to send Agent Mail bootstrap prompt for agent %d: %v\n", idx, err)
 				}
 			}
@@ -2423,7 +2453,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			if cassContext != "" && !hasPrompt {
 				// Wait a bit for agent to start (simple heuristic)
 				time.Sleep(500 * time.Millisecond)
-				if err := sendPromptWithDoubleEnterForAgent(paneID, cassContext, tmux.AgentType(agentType)); err != nil {
+				if err := sendPrompt(cassContext); err != nil {
 					if !IsJSONOutput() {
 						fmt.Printf("⚠ Warning: failed to inject context for agent %d: %v\n", idx, err)
 					}
@@ -2438,7 +2468,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 				if recoveryPrompt != "" {
 					// Small delay to let agent initialize or after CASS
 					time.Sleep(300 * time.Millisecond)
-					if err := sendPromptWithDoubleEnterForAgent(paneID, recoveryPrompt, tmux.AgentType(agentType)); err != nil {
+					if err := sendPrompt(recoveryPrompt); err != nil {
 						if !IsJSONOutput() {
 							fmt.Printf("⚠ Warning: failed to inject recovery context for agent %d: %v\n", idx, err)
 						}
@@ -2475,15 +2505,17 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 					// fire-and-forget on timeout so we keep the original
 					// "always send" behavior — better to over-deliver than to
 					// silently drop. (#158)
-					if !waitForPaneAgentIdle(paneID, string(agentType), 30*time.Second) && !IsJSONOutput() {
+					idle := waitForPaneAgentIdle(paneID, string(agentType), paneLaunch, 30*time.Second)
+					if !idle && paneLaunch() != tmux.LaunchExited && !IsJSONOutput() {
 						fmt.Printf("⚠ Warning: timed out waiting for %s agent %d to become idle; sending prompt anyway\n", agentType, idx)
 					}
 				}
 
-				if err := sendPromptWithDoubleEnterForAgent(paneID, finalPrompt, tmux.AgentType(agentType)); err != nil {
+				if err := sendPrompt(finalPrompt); err != nil {
 					if !IsJSONOutput() {
 						fmt.Printf("⚠ Warning: failed to send prompt to agent %d: %v\n", idx, err)
 					}
+					return
 				}
 
 				// Update spawn state (only for staggered mode where we track progress)
@@ -2641,8 +2673,56 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		return outputError(err)
 	}
 
+	// checkLaunches records how each launch went so far. Setup and the assign
+	// phase can each take a minute, so it runs after both.
+	var launchErr error
+	checkLaunches := func() {
+		var exited []string
+		for i := range launchedAgents {
+			agent := &launchedAgents[i]
+			agent.launch = launchState(agent.paneID)
+			if agent.launch == tmux.LaunchExited {
+				exited = append(exited, fmt.Sprintf("%s in pane %d", agent.agentType, agent.paneIndex))
+			}
+		}
+		auditAgentsExited = len(exited)
+		if len(exited) > 0 {
+			launchErr = fmt.Errorf("%w: %s (%d of %d agents); the pane shows why",
+				errAgentExited, strings.Join(exited, ", "), len(exited), len(launchedAgents))
+		}
+	}
+	checkLaunches()
+
+	// hasExited is asked again right before the assign phase types into a pane.
+	// It answers only for panes this spawn launched: in a reused session,
+	// another pane can hold the report of a launch that has since been replaced.
+	hasExited := func(paneID string) bool {
+		for _, agent := range launchedAgents {
+			if agent.paneID == paneID {
+				return launchState(paneID) == tmux.LaunchExited
+			}
+		}
+		return false
+	}
+
+	codexStarted := 0
+	for _, agent := range launchedAgents {
+		if agent.launch == tmux.LaunchUnknown && !IsJSONOutput() {
+			output.PrintWarningf("Could not tell whether the %s agent in pane %d started", agent.agentType, agent.paneIndex)
+		}
+		if agent.launch != tmux.LaunchExited && agent.agentType == string(AgentTypeCodex) {
+			codexStarted++
+		}
+	}
+	if launchErr != nil && !IsJSONOutput() {
+		output.PrintWarning(launchErr.Error())
+	}
+	if err := recordCodexSuccesses(dir, codexStarted); err != nil && !IsJSONOutput() {
+		output.PrintWarningf("Failed to persist rate limit history: %v", err)
+	}
+
 	if maxStaggerDelay > 0 {
-		if !IsJSONOutput() {
+		if !IsJSONOutput() && spawnState.PendingCount() == 0 {
 			fmt.Println("✓ All staggered prompts delivered")
 		}
 		// Clean up spawn state file now that all prompts are sent
@@ -2690,12 +2770,16 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 	))
 
 	for _, agent := range launchedAgents {
+		eventType, message := events.WebhookAgentStarted, fmt.Sprintf("Agent started (%s)", agent.agentType)
+		if agent.launch == tmux.LaunchExited {
+			eventType, message = events.WebhookAgentError, fmt.Sprintf("Agent exited during launch (%s)", agent.agentType)
+		}
 		events.DefaultEmitter().Emit(events.NewWebhookEvent(
-			events.WebhookAgentStarted,
+			eventType,
 			opts.Session,
 			agent.paneID,
 			agent.agentType,
-			fmt.Sprintf("Agent started (%s)", agent.agentType),
+			message,
 			map[string]string{
 				"project_dir":    dir,
 				"pane_index":     fmt.Sprintf("%d", agent.paneIndex),
@@ -2709,6 +2793,9 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 	// Emit analytics events (JSONL) for session creation and agent spawns.
 	events.EmitSessionCreate(opts.Session, opts.CCCount, opts.CodCount, opts.GmiCount, opts.AgyCount, opts.CursorCount, opts.WindsurfCount, opts.AiderCount, opts.OpencodeCount, opts.OllamaCount, dir, opts.RecipeName)
 	for _, agent := range launchedAgents {
+		if agent.launch == tmux.LaunchExited {
+			continue
+		}
 		events.Emit(events.EventAgentSpawn, opts.Session, events.AgentSpawnData{
 			AgentType: agent.agentType,
 			Model:     agent.resolvedModel,
@@ -2725,7 +2812,9 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		paneDelays := make(map[int]time.Duration)
 		panePersonas := make(map[int]string)
 		panePersonaPromptSources := make(map[int]string)
+		paneLaunches := make(map[int]tmux.LaunchState)
 		for _, agent := range launchedAgents {
+			paneLaunches[agent.paneIndex] = agent.launch
 			paneDelays[agent.paneIndex] = agent.promptDelay
 			if agent.persona != "" {
 				panePersonas[agent.paneIndex] = agent.persona
@@ -2749,6 +2838,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 				Width:               p.Width,
 				Height:              p.Height,
 				Command:             p.Command,
+				Status:              string(paneLaunches[p.Index]),
 				PromptDelayMs:       paneDelays[p.Index].Milliseconds(),
 			}
 			incrementAgentCounts(&agentCounts, p.Type)
@@ -2795,10 +2885,22 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			ProfileSet:          opts.ProfileSetName,
 		}
 
+		// The response is printed in full even when an agent exited; the exit
+		// code then says that not every agent started.
+		printResponse := func(v any) error {
+			if err := output.PrintJSON(v); err != nil {
+				return err
+			}
+			if launchErr != nil {
+				return errors.Join(errJSONFailure, launchErr)
+			}
+			return nil
+		}
+
 		// If assignment is enabled, wait for agents and run assignment phase
 		if opts.Assign {
 			// Wait for agents to become ready
-			readyCount, waitErr := waitForAgentsReady(opts.Session, opts.AssignReadyTimeout)
+			readyCount, waitErr := waitForAgentsReady(opts.Session, hasExited, opts.AssignReadyTimeout)
 
 			var assignResult *AssignOutputEnhanced
 			var assignErrors []string
@@ -2809,7 +2911,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 
 			var initResult *SpawnInitResult
 			if opts.InitPrompt != "" {
-				agentsReached, initErr := sendInitPromptToReadyAgents(opts.Session, opts.InitPrompt, opts.InitPromptWithAgentName)
+				agentsReached, initErr := sendInitPromptToReadyAgents(opts.Session, hasExited, opts.InitPrompt, opts.InitPromptWithAgentName)
 				initResult = &SpawnInitResult{
 					PromptSent:    initErr == nil,
 					AgentsReached: agentsReached,
@@ -2820,7 +2922,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			}
 
 			// Run assignment phase (even if ready wait timed out)
-			result, err := runAssignmentPhase(opts.Session, opts)
+			result, err := runAssignmentPhase(opts.Session, hasExited, opts)
 			if err != nil {
 				assignErrors = append(assignErrors, fmt.Sprintf("assignment failed: %v", err))
 			} else {
@@ -2841,10 +2943,19 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 				}
 				assignResult.Errors = append(assignResult.Errors, assignErrors...)
 			}
-			return output.PrintJSON(combinedResult)
+			// An agent can have exited since the response was built.
+			checkLaunches()
+			for _, agent := range launchedAgents {
+				for i, p := range finalPanes {
+					if p.ID == agent.paneID {
+						paneResponses[i].Status = string(agent.launch)
+					}
+				}
+			}
+			return printResponse(combinedResult)
 		}
 
-		return output.PrintJSON(spawnResponse)
+		return printResponse(spawnResponse)
 	}
 
 	// Print "What's next?" suggestions
@@ -2887,7 +2998,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			}
 		}
 		hookCtx.AdditionalEnv["NTM_PANE_TITLES"] = strings.Join(paneTitles, ",")
-		hookCtx.AdditionalEnv["NTM_SPAWN_SUCCESS"] = "true"
+		hookCtx.AdditionalEnv["NTM_SPAWN_SUCCESS"] = strconv.FormatBool(launchErr == nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		results, postErr := hookExec.RunHooksForEvent(ctx, hooks.EventPostSpawn, hookCtx)
@@ -2938,7 +3049,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		steps := output.NewSteps()
 		steps.Start("Waiting for agents to become ready")
 
-		readyCount, err := waitForAgentsReady(opts.Session, opts.AssignReadyTimeout)
+		readyCount, err := waitForAgentsReady(opts.Session, hasExited, opts.AssignReadyTimeout)
 		if err != nil {
 			steps.Warn()
 			output.PrintWarningf("Ready wait failed: %v (continuing with %d ready agents)", err, readyCount)
@@ -2949,7 +3060,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 
 		if opts.InitPrompt != "" {
 			steps.Start("Sending init prompt to ready agents")
-			agentsReached, initErr := sendInitPromptToReadyAgents(opts.Session, opts.InitPrompt, opts.InitPromptWithAgentName)
+			agentsReached, initErr := sendInitPromptToReadyAgents(opts.Session, hasExited, opts.InitPrompt, opts.InitPromptWithAgentName)
 			if initErr != nil {
 				steps.Warn()
 				output.PrintWarningf("Init prompt failed: %v", initErr)
@@ -2960,7 +3071,7 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 		}
 
 		steps.Start("Assigning work to agents")
-		assignResult, err := runAssignmentPhase(opts.Session, opts)
+		assignResult, err := runAssignmentPhase(opts.Session, hasExited, opts)
 		if err != nil {
 			steps.Warn()
 			output.PrintWarningf("Assignment failed: %v", err)
@@ -2968,9 +3079,10 @@ func spawnSessionLogic(opts SpawnOptions) (err error) {
 			steps.Done()
 			output.PrintInfof("Assigned %d tasks (strategy: %s)", len(assignResult.Assignments), assignResult.Strategy)
 		}
+		checkLaunches()
 	}
 
-	return nil
+	return launchErr
 }
 
 func resolveSpawnPanePrompt(opts SpawnOptions, agentType AgentType, agentOrder int) (string, error) {
@@ -4600,9 +4712,63 @@ func worktreeLookupOrNil(manager *worktrees.WorktreeManager) worktreeLookup {
 	return manager
 }
 
-// waitForAgentsReady waits for spawned agents to show ready/idle prompts.
-// Returns the number of ready agents and any error.
-func waitForAgentsReady(session string, timeout time.Duration) (int, error) {
+// agentLaunchTimeout is how long spawn waits for a pane's shell to reach the
+// launch command, and agentLaunchSettle is how long the agent must then stay up
+// before anything is typed to it. A rejected option exits within about 150 ms.
+const (
+	agentLaunchTimeout = 30 * time.Second
+	agentLaunchSettle  = 2 * time.Second
+	agentLaunchPoll    = 100 * time.Millisecond
+)
+
+// errAgentExited means an agent exited while spawn was still working with it.
+// The text leaves out "agent exited", which internal/robot reads as an error
+// of whichever agent has it on its screen.
+var errAgentExited = errors.New("exited during launch")
+
+// waitForAgentLaunch polls state until the agent has exited, or has been
+// running for settle. If the launch command hasn't been reached by timeout,
+// it returns tmux.LaunchUnknown.
+func waitForAgentLaunch(state func() tmux.LaunchState, timeout, settle time.Duration) tmux.LaunchState {
+	start := time.Now()
+	var runningSince time.Time
+	for {
+		current := state()
+		switch {
+		case current == tmux.LaunchExited:
+			return current
+		case current == tmux.LaunchRunning && runningSince.IsZero():
+			runningSince = time.Now()
+		case current == tmux.LaunchRunning && time.Since(runningSince) >= settle:
+			return current
+		case current == tmux.LaunchUnknown && time.Since(start) >= timeout:
+			return current
+		}
+		time.Sleep(agentLaunchPoll)
+	}
+}
+
+// recordCodexSuccesses adds n successful Codex launches to the project's rate
+// limit history. It reads the file again first, because the session monitor may
+// have recorded a limit there while spawn waited, and leaves a file that it
+// can't read as it is.
+func recordCodexSuccesses(dir string, n int) error {
+	if n == 0 {
+		return nil
+	}
+	tracker := ratelimit.NewRateLimitTracker(dir)
+	if err := tracker.LoadFromDir(dir); err != nil {
+		return err
+	}
+	for range n {
+		tracker.RecordSuccess("openai")
+	}
+	return tracker.SaveToDir(dir)
+}
+
+// waitForAgentsReady waits for spawned agents to show ready/idle prompts,
+// ignoring the panes skip reports. Returns the number of ready agents and any error.
+func waitForAgentsReady(session string, skip func(paneID string) bool, timeout time.Duration) (int, error) {
 	deadline := time.Now().Add(timeout)
 	pollInterval := 2 * time.Second
 	lastReady := 0
@@ -4615,7 +4781,10 @@ func waitForAgentsReady(session string, timeout time.Duration) (int, error) {
 		}
 
 		readyCount := 0
-		readyPanes, agentCount := collectReadyAgentPanes(panes, tmux.CaptureForStatusDetection)
+		readyPanes, agentCount := collectReadyAgentPanes(panes, skip, tmux.CaptureForStatusDetection)
+		if agentCount == 0 {
+			return 0, errors.New("no agents are running")
+		}
 		readyCount = len(readyPanes)
 
 		lastReady = readyCount
@@ -4640,7 +4809,7 @@ func waitForAgentsReady(session string, timeout time.Duration) (int, error) {
 // `You are agent <session>_<type>_<idx>. Use this name when registering
 // with Agent Mail or referring to yourself.` prepended to `prompt`.
 // See ntm#138.
-func sendInitPromptToReadyAgents(session, prompt string, withAgentName bool) (int, error) {
+func sendInitPromptToReadyAgents(session string, skip func(paneID string) bool, prompt string, withAgentName bool) (int, error) {
 	if strings.TrimSpace(prompt) == "" {
 		return 0, nil
 	}
@@ -4650,12 +4819,16 @@ func sendInitPromptToReadyAgents(session, prompt string, withAgentName bool) (in
 		return 0, fmt.Errorf("failed to get panes: %w", err)
 	}
 
-	readyPanes, _ := collectReadyAgentPanes(panes, tmux.CaptureForStatusDetection)
+	readyPanes, _ := collectReadyAgentPanes(panes, skip, tmux.CaptureForStatusDetection)
 
 	agentsReached := 0
 	var errs []string
 
 	for _, pane := range readyPanes {
+		// Each send takes over a second, so this agent may have exited since.
+		if skip(pane.ID) {
+			continue
+		}
 		paneAgentType := detectAgentTypeFromPane(pane)
 		perPanePrompt := prompt
 		if withAgentName {
@@ -4681,13 +4854,13 @@ func sendInitPromptToReadyAgents(session, prompt string, withAgentName bool) (in
 	return agentsReached, nil
 }
 
-func collectReadyAgentPanes(panes []tmux.Pane, capture func(string) (string, error)) ([]tmux.Pane, int) {
+func collectReadyAgentPanes(panes []tmux.Pane, skip func(paneID string) bool, capture func(string) (string, error)) ([]tmux.Pane, int) {
 	readyPanes := make([]tmux.Pane, 0, len(panes))
 	agentCount := 0
 
 	for _, pane := range panes {
 		agentType := detectAgentTypeFromPane(pane)
-		if agentType == "user" || agentType == "unknown" {
+		if agentType == "user" || agentType == "unknown" || skip(pane.ID) {
 			continue
 		}
 		agentCount++
@@ -4704,12 +4877,16 @@ func collectReadyAgentPanes(panes []tmux.Pane, capture func(string) (string, err
 // waitForPaneAgentIdle polls a single pane's scrollback until the agent
 // reaches "idle" (i.e. its welcome banner has been replaced by the input
 // prompt) or the timeout expires. Returns true if the pane became idle in
-// time. Used by the immediate-prompt path in spawn so we no longer race
-// CC's welcome with a fixed 200ms sleep. (#158)
-func waitForPaneAgentIdle(paneID, agentTypeStr string, timeout time.Duration) bool {
+// time, and false at once if launchState says that the agent has exited. Used
+// by the immediate-prompt path in spawn so we no longer race CC's welcome with
+// a fixed 200ms sleep. (#158)
+func waitForPaneAgentIdle(paneID, agentTypeStr string, launchState func() tmux.LaunchState, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	pollInterval := 200 * time.Millisecond
 	for {
+		if launchState() == tmux.LaunchExited {
+			return false
+		}
 		scrollback, _ := tmux.CaptureForStatusDetection(paneID)
 		if determineAgentState(scrollback, agentTypeStr) == "idle" {
 			return true
@@ -4721,9 +4898,9 @@ func waitForPaneAgentIdle(paneID, agentTypeStr string, timeout time.Duration) bo
 	}
 }
 
-// runAssignmentPhase executes the assignment phase after spawn.
-// Returns the assignment result or error.
-func runAssignmentPhase(session string, opts SpawnOptions) (*AssignOutputEnhanced, error) {
+// runAssignmentPhase executes the assignment phase after spawn, giving no work
+// to the panes skip reports. Returns the assignment result or error.
+func runAssignmentPhase(session string, skip func(paneID string) bool, opts SpawnOptions) (*AssignOutputEnhanced, error) {
 	// Use opts.AssignVerbose/Quiet if explicitly set, otherwise use JSON-based defaults
 	verbose := opts.AssignVerbose
 	quiet := opts.AssignQuiet
@@ -4747,6 +4924,7 @@ func runAssignmentPhase(session string, opts SpawnOptions) (*AssignOutputEnhance
 		Verbose:         verbose,
 		Quiet:           quiet,
 		Timeout:         timeout,
+		SkipPane:        skip,
 	}
 
 	// Get assignment recommendations

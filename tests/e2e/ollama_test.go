@@ -206,7 +206,7 @@ func TestOllamaE2E_PullAndSpawnLocalAgent(t *testing.T) {
 	config := fmt.Sprintf(`projects_base = %q
 
 [agents]
-ollama = "sh -lc 'echo local-ollama-ready {{shellQuote (.Model | default \"codellama:latest\")}}; sleep 2'"
+ollama = "sh -lc 'echo local-ollama-ready {{shellQuote (.Model | default \"codellama:latest\")}}; sleep 300'"
 claude = "echo claude"
 codex = "echo codex"
 gemini = "echo gemini"

@@ -347,8 +347,9 @@ func TestRESTSessionsWithLiveTmux(t *testing.T) {
 	// Create a live tmux session first
 	projectsBase := t.TempDir()
 	session := testutil.CreateTestSession(t, logger, testutil.SessionConfig{
-		Agents:  testutil.AgentConfig{Claude: 1},
-		WorkDir: projectsBase,
+		Agents:    testutil.AgentConfig{Claude: 1},
+		WorkDir:   projectsBase,
+		ExtraArgs: []string{"--config", testutil.CreateNTMConfig(t, filepath.Join(projectsBase, "session"), logger)},
 	})
 	logger.Log("Created tmux session: %s", session)
 
@@ -389,8 +390,9 @@ func TestRESTPaneOutput(t *testing.T) {
 	// Create session with one Claude agent
 	projectsBase := t.TempDir()
 	session := testutil.CreateTestSession(t, logger, testutil.SessionConfig{
-		Agents:  testutil.AgentConfig{Claude: 1},
-		WorkDir: projectsBase,
+		Agents:    testutil.AgentConfig{Claude: 1},
+		WorkDir:   projectsBase,
+		ExtraArgs: []string{"--config", testutil.CreateNTMConfig(t, filepath.Join(projectsBase, "session"), logger)},
 	})
 
 	// Send a marker to the user pane
@@ -866,8 +868,9 @@ func TestRESTFullSessionFlow(t *testing.T) {
 	// Step 1: Create session using CLI (REST spawn not yet available)
 	projectsBase := t.TempDir()
 	session := testutil.CreateTestSession(t, logger, testutil.SessionConfig{
-		Agents:  testutil.AgentConfig{Claude: 1},
-		WorkDir: projectsBase,
+		Agents:    testutil.AgentConfig{Claude: 1},
+		WorkDir:   projectsBase,
+		ExtraArgs: []string{"--config", testutil.CreateNTMConfig(t, filepath.Join(projectsBase, "session"), logger)},
 	})
 	logger.Log("Step 1: Session created: %s", session)
 
